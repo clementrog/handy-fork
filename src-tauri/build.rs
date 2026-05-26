@@ -144,14 +144,20 @@ fn build_apple_intelligence_bridge() {
         .to_string()
     });
 
-    // Check if the SDK supports FoundationModels (required for Apple Intelligence)
+    // Check if the SDK supports FoundationModels (required for Apple Intelligence).
+    // HANDY_NO_APPLE_INTELLIGENCE=1 forces the stub even when the framework is present,
+    // for environments where the Xcode toolchain lacks FoundationModelsMacros.
+    let force_stub = env::var("HANDY_NO_APPLE_INTELLIGENCE").is_ok();
     let framework_path =
         Path::new(&sdk_path).join("System/Library/Frameworks/FoundationModels.framework");
-    let has_foundation_models = framework_path.exists();
+    let has_foundation_models = framework_path.exists() && !force_stub;
 
     let source_file = if has_foundation_models {
         println!("cargo:warning=Building with Apple Intelligence support.");
         REAL_SWIFT_FILE
+    } else if force_stub {
+        println!("cargo:warning=HANDY_NO_APPLE_INTELLIGENCE set; building stubs.");
+        STUB_SWIFT_FILE
     } else {
         println!("cargo:warning=Apple Intelligence SDK not found. Building with stubs.");
         STUB_SWIFT_FILE

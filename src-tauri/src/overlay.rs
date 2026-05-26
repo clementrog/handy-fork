@@ -1,6 +1,7 @@
 use crate::input;
 use crate::settings;
 use crate::settings::OverlayPosition;
+use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
 
 #[cfg(not(target_os = "macos"))]
@@ -31,8 +32,8 @@ tauri_panel! {
     })
 }
 
-const OVERLAY_WIDTH: f64 = 172.0;
-const OVERLAY_HEIGHT: f64 = 36.0;
+const OVERLAY_WIDTH: f64 = 300.0;
+const OVERLAY_HEIGHT: f64 = 78.0;
 
 #[cfg(target_os = "macos")]
 const OVERLAY_TOP_OFFSET: f64 = 46.0;
@@ -319,7 +320,39 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     }
 }
 
-fn show_overlay_state(app_handle: &AppHandle, state: &str) {
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OverlayPayload {
+    state: String,
+    mode_label: String,
+    mic_name: String,
+}
+
+/// Human-readable name of the microphone the next recording will use.
+/// Falls back to a generic label when the user relies on the system default.
+fn mic_name(app_handle: &AppHandle) -> String {
+    let settings = settings::get_settings(app_handle);
+    settings
+        .selected_microphone
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "System default".to_string())
+}
+
+fn mode_label(app_handle: &AppHandle, post_process: bool) -> String {
+    if !post_process {
+        return "Raw transcription".to_string();
+    }
+
+    let settings = settings::get_settings(app_handle);
+    match settings.post_process_selected_prompt_id.as_deref() {
+        Some("mode1_cleanup") => "Mode 1 · Clean transcription".to_string(),
+        Some("mode2_structured") => "Mode 2 · Structured output".to_string(),
+        Some(_) => "Processed transcription".to_string(),
+        None => "Processed transcription".to_string(),
+    }
+}
+
+fn show_overlay_state(app_handle: &AppHandle, state: &str, post_process: bool) {
     // Check if overlay should be shown based on position setting
     let settings = settings::get_settings(app_handle);
     if settings.overlay_position == OverlayPosition::None {
@@ -335,23 +368,28 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str) {
         #[cfg(target_os = "windows")]
         force_overlay_topmost(&overlay_window);
 
-        let _ = overlay_window.emit("show-overlay", state);
+        let payload = OverlayPayload {
+            state: state.to_string(),
+            mode_label: mode_label(app_handle, post_process),
+            mic_name: mic_name(app_handle),
+        };
+        let _ = overlay_window.emit("show-overlay", payload);
     }
 }
 
-/// Shows the recording overlay window with fade-in animation
-pub fn show_recording_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, "recording");
+/// Shows the recording overlay window with a mode label.
+pub fn show_recording_overlay_for_mode(app_handle: &AppHandle, post_process: bool) {
+    show_overlay_state(app_handle, "recording", post_process);
 }
 
-/// Shows the transcribing overlay window
-pub fn show_transcribing_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, "transcribing");
+/// Shows the transcribing overlay window with a mode label.
+pub fn show_transcribing_overlay_for_mode(app_handle: &AppHandle, post_process: bool) {
+    show_overlay_state(app_handle, "transcribing", post_process);
 }
 
 /// Shows the processing overlay window
 pub fn show_processing_overlay(app_handle: &AppHandle) {
-    show_overlay_state(app_handle, "processing");
+    show_overlay_state(app_handle, "processing", true);
 }
 
 /// Updates the overlay window position based on current settings

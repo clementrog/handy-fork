@@ -12,6 +12,8 @@ mod llm_client;
 mod managers;
 mod overlay;
 pub mod portable;
+mod preview_focus;
+mod preview_panel;
 mod settings;
 mod shortcut;
 mod signal_handle;
@@ -292,6 +294,9 @@ fn initialize_core_logic(app_handle: &AppHandle) {
 
     // Create the recording overlay window (hidden by default)
     utils::create_recording_overlay(app_handle);
+
+    // Create the editable pre-paste preview window (hidden by default)
+    preview_panel::create_preview_panel(app_handle);
 }
 
 #[tauri::command]
@@ -377,6 +382,9 @@ pub fn run(cli_args: CliArgs) {
             trigger_update_check,
             show_main_window_command,
             commands::cancel_operation,
+            commands::preview::preview_paste,
+            commands::preview::preview_copy,
+            commands::preview::preview_cancel,
             commands::is_portable,
             commands::get_app_dir_path,
             commands::get_app_settings,
@@ -481,6 +489,51 @@ pub fn run(cli_args: CliArgs) {
 
     builder
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            log::info!("single_instance handler fired with args: {:?}", args);
+            // Extract optional --prompt-id and --model overrides; apply atomically
+            // before forwarding the toggle so the running pipeline picks them up.
+            let extract = |flag: &str| -> Option<String> {
+                args.windows(2)
+                    .find_map(|pair| (pair[0] == flag).then(|| pair[1].clone()))
+            };
+            let prompt_id = extract("--prompt-id");
+            let model = extract("--model");
+            log::info!(
+                "extracted overrides: prompt_id={:?}, model={:?}",
+                prompt_id,
+                model
+            );
+            if prompt_id.is_some() || model.is_some() {
+                let mut settings = crate::settings::get_settings(app);
+                if let Some(id) = prompt_id {
+                    if settings.post_process_prompts.iter().any(|p| p.id == id) {
+                        log::info!("setting post_process_selected_prompt_id={}", id);
+                        settings.post_process_selected_prompt_id = Some(id);
+                    } else {
+                        log::warn!("--prompt-id '{}' not in post_process_prompts; ignoring", id);
+                    }
+                }
+                if let Some(m) = model {
+                    let provider_id = settings.post_process_provider_id.clone();
+                    log::info!("setting post_process_models[{}]={}", provider_id, m);
+                    settings.post_process_models.insert(provider_id, m);
+                }
+                crate::settings::write_settings(app, settings);
+                // Auto-save's spawned task isn't reliably flushed before this
+                // closure returns (the second instance exits and the first's
+                // tokio runtime may not have ticked yet), so flush synchronously.
+                use tauri_plugin_store::StoreExt;
+                match app.store(crate::portable::store_path(
+                    crate::settings::SETTINGS_STORE_PATH,
+                )) {
+                    Ok(store) => match store.save() {
+                        Ok(()) => log::info!("write_settings completed and store.save() flushed"),
+                        Err(e) => log::error!("store.save() failed: {}", e),
+                    },
+                    Err(e) => log::error!("re-acquiring store for save failed: {}", e),
+                }
+            }
+
             if args.iter().any(|a| a == "--toggle-transcription") {
                 signal_handle::send_transcription_input(app, "transcribe", "CLI");
             } else if args.iter().any(|a| a == "--toggle-post-process") {
@@ -539,6 +592,7 @@ pub fn run(cli_args: CliArgs) {
             FILE_LOG_LEVEL.store(file_log_level.to_level_filter() as u8, Ordering::Relaxed);
             let app_handle = app.handle().clone();
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
+            app.manage(preview_focus::PreviewFocus::default());
 
             initialize_core_logic(&app_handle);
 

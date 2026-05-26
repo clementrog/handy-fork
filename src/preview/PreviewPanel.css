@@ -1,0 +1,308 @@
+:root {
+  color-scheme: dark;
+  --pv-text: rgba(255, 255, 255, 0.92);
+  --pv-text-dim: rgba(255, 255, 255, 0.55);
+  --pv-text-faint: rgba(255, 255, 255, 0.38);
+  --pv-hairline: rgba(255, 255, 255, 0.08);
+  --pv-surface: rgba(255, 255, 255, 0.05);
+  --pv-surface-hover: rgba(255, 255, 255, 0.09);
+  --pv-accent: #7c8cff;
+}
+
+/* Transparent gutter around the panel lets its soft shadow bleed. */
+.preview-panel {
+  position: fixed;
+  inset: 14px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px 12px;
+  border-radius: 20px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(20, 20, 24, 0.72);
+  -webkit-backdrop-filter: blur(28px) saturate(160%);
+  backdrop-filter: blur(28px) saturate(160%);
+  box-shadow:
+    0 18px 50px rgba(0, 0, 0, 0.45),
+    0 2px 8px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  color: var(--pv-text);
+  font-family:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto,
+    sans-serif;
+  font-size: 13px;
+  /* Mount transition (replayed on every show). */
+  opacity: 0;
+  transform: translateY(6px) scale(0.992);
+  transition:
+    opacity 140ms ease-out,
+    transform 140ms ease-out;
+}
+
+.preview-panel.is-mounted {
+  opacity: 1;
+  transform: none;
+}
+
+/* ---- Header ---- */
+.preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  /* Drag strip — feels like grabbing the panel chrome. */
+  cursor: default;
+}
+
+.preview-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.preview-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--pv-accent);
+  box-shadow: 0 0 8px rgba(124, 140, 255, 0.6);
+  flex-shrink: 0;
+}
+
+.preview-title {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--pv-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.preview-mode {
+  flex-shrink: 0;
+  max-width: 60%;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--pv-hairline);
+  background: var(--pv-surface);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--pv-text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- Editor ---- */
+.preview-editor {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.preview-textarea {
+  flex: 1;
+  min-height: 110px;
+  resize: none;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--pv-hairline);
+  background: var(--pv-surface);
+  color: var(--pv-text);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.55;
+  transition:
+    border-color 120ms ease-out,
+    box-shadow 120ms ease-out,
+    background-color 120ms ease-out;
+}
+
+.preview-textarea::placeholder {
+  color: var(--pv-text-faint);
+}
+
+.preview-textarea:focus {
+  outline: none;
+  border-color: rgba(124, 140, 255, 0.45);
+  background: rgba(255, 255, 255, 0.06);
+  box-shadow: 0 0 0 3px rgba(124, 140, 255, 0.16);
+}
+
+/* ---- Meta row (stats + raw toggle) ---- */
+.preview-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 16px;
+}
+
+.preview-stats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--pv-text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.preview-meta-sep {
+  color: rgba(255, 255, 255, 0.2);
+}
+
+.preview-raw-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--pv-text-dim);
+  transition: color 120ms ease-out;
+}
+
+.preview-raw-toggle:hover {
+  color: var(--pv-text);
+}
+
+.preview-chevron {
+  display: inline-block;
+  font-size: 13px;
+  line-height: 1;
+  transition: transform 140ms ease-out;
+}
+
+.preview-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.preview-raw-text {
+  margin: 0;
+  max-height: 104px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--pv-hairline);
+  background: rgba(0, 0, 0, 0.22);
+  color: var(--pv-text-dim);
+  font-family:
+    ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* ---- Footer command bar ---- */
+.preview-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 2px;
+  padding-top: 10px;
+  border-top: 1px solid var(--pv-hairline);
+}
+
+.preview-hints {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.preview-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--pv-text-faint);
+  white-space: nowrap;
+}
+
+.preview-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 5px;
+  border: 1px solid var(--pv-hairline);
+  background: var(--pv-surface);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--pv-text-dim);
+}
+
+.preview-buttons {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.preview-btn {
+  padding: 6px 13px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease-out,
+    border-color 120ms ease-out,
+    transform 70ms ease-out;
+}
+
+.preview-btn:active {
+  transform: scale(0.97);
+}
+
+.preview-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(124, 140, 255, 0.3);
+}
+
+.preview-btn-ghost {
+  background: transparent;
+  color: var(--pv-text-dim);
+}
+
+.preview-btn-ghost:hover {
+  background: var(--pv-surface);
+  color: var(--pv-text);
+}
+
+.preview-btn-secondary {
+  background: var(--pv-surface);
+  border-color: var(--pv-hairline);
+  color: var(--pv-text);
+}
+
+.preview-btn-secondary:hover {
+  background: var(--pv-surface-hover);
+}
+
+.preview-btn-primary {
+  background: rgba(255, 255, 255, 0.95);
+  color: #16161a;
+}
+
+.preview-btn-primary:hover {
+  background: #ffffff;
+}

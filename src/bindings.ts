@@ -439,6 +439,42 @@ async showMainWindowCommand() : Promise<Result<null, string>> {
 async cancelOperation() : Promise<void> {
     await TAURI_INVOKE("cancel_operation");
 },
+/**
+ * Insert the (possibly edited) text into the previously active app.
+ * 
+ * The preview is a focusable window, so we hide it first to return focus to
+ * the prior app, then paste after a short delay.
+ * 
+ * Paste is timing- and OS-dependent, so on failure we never silently drop the
+ * text: we copy it to the clipboard (so ⌘V recovers it) and emit `paste-error`
+ * to surface a toast — mirroring the auto-paste path's error signalling.
+ */
+async previewPaste(text: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("preview_paste", { text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Copy the (possibly edited) text to the clipboard and close the preview.
+ * The most reliable action: the user pastes it wherever they want.
+ */
+async previewCopy(text: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("preview_copy", { text }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Close the preview without inserting anything.
+ */
+async previewCancel() : Promise<void> {
+    await TAURI_INVOKE("preview_cancel");
+},
 async isPortable() : Promise<boolean> {
     return await TAURI_INVOKE("is_portable");
 },

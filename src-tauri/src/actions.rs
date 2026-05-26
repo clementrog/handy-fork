@@ -9,7 +9,8 @@ use crate::settings::{get_settings, AppSettings, APPLE_INTELLIGENCE_PROVIDER_ID}
 use crate::shortcut;
 use crate::tray::{change_tray_icon, TrayIconState};
 use crate::utils::{
-    self, show_processing_overlay, show_recording_overlay, show_transcribing_overlay,
+    self, show_processing_overlay, show_recording_overlay_for_mode,
+    show_transcribing_overlay_for_mode,
 };
 use crate::TranscriptionCoordinator;
 use ferrous_opencc::{config::BuiltinConfig, OpenCC};
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
+use tauri_plugin_clipboard_manager::ClipboardExt;
 
 #[derive(Clone, serde::Serialize)]
 struct RecordingErrorEvent {
@@ -29,10 +31,32 @@ struct RecordingErrorEvent {
 
 /// Drop guard that notifies the [`TranscriptionCoordinator`] when the
 /// transcription pipeline finishes — whether it completes normally or panics.
-struct FinishGuard(AppHandle);
+///
+/// When the result is handed off to the editable preview window, the guard is
+/// [`disarm`](FinishGuard::disarm)ed so the coordinator stays in `Processing`
+/// until the user resolves the preview (paste/copy/cancel). Those commands —
+/// via [`crate::preview_panel::hide_preview`] — then notify it finished. This
+/// prevents a second dictation from starting and overwriting the open preview.
+struct FinishGuard {
+    app: AppHandle,
+    armed: bool,
+}
+impl FinishGuard {
+    fn new(app: AppHandle) -> Self {
+        Self { app, armed: true }
+    }
+    /// Hand off responsibility for notifying the coordinator to someone else
+    /// (the preview window). After this, dropping the guard is a no-op.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
 impl Drop for FinishGuard {
     fn drop(&mut self) {
-        if let Some(c) = self.0.try_state::<TranscriptionCoordinator>() {
+        if !self.armed {
+            return;
+        }
+        if let Some(c) = self.app.try_state::<TranscriptionCoordinator>() {
             c.notify_processing_finished();
         }
     }
@@ -346,6 +370,17 @@ pub(crate) struct ProcessedTranscription {
     pub post_process_prompt: Option<String>,
 }
 
+/// Whether the result should open the editable preview window instead of being
+/// auto-pasted. Currently scoped to Mode 2 (the long/structured rewrite), where
+/// reviewing before insertion matters most.
+fn should_preview_before_paste(app: &AppHandle, post_process: bool) -> bool {
+    if !post_process {
+        return false;
+    }
+    let settings = get_settings(app);
+    settings.post_process_selected_prompt_id.as_deref() == Some("mode2_structured")
+}
+
 pub(crate) async fn process_transcription_output(
     app: &AppHandle,
     transcription: &str,
@@ -406,7 +441,7 @@ impl ShortcutAction for TranscribeAction {
 
         let binding_id = binding_id.to_string();
         change_tray_icon(app, TrayIconState::Recording);
-        show_recording_overlay(app);
+        show_recording_overlay_for_mode(app, self.post_process);
 
         // Get the microphone mode to determine audio feedback timing
         let settings = get_settings(app);
@@ -502,7 +537,7 @@ impl ShortcutAction for TranscribeAction {
         let hm = Arc::clone(&app.state::<Arc<HistoryManager>>());
 
         change_tray_icon(app, TrayIconState::Transcribing);
-        show_transcribing_overlay(app);
+        show_transcribing_overlay_for_mode(app, self.post_process);
 
         // Unmute before playing audio feedback so the stop sound is audible
         rm.remove_mute();
@@ -514,7 +549,7 @@ impl ShortcutAction for TranscribeAction {
         let post_process = self.post_process;
 
         tauri::async_runtime::spawn(async move {
-            let _guard = FinishGuard(ah.clone());
+            let mut finish_guard = FinishGuard::new(ah.clone());
             debug!(
                 "Starting async transcription task for binding: {}",
                 binding_id
@@ -586,6 +621,10 @@ impl ShortcutAction for TranscribeAction {
                                 process_transcription_output(&ah, &transcription, post_process)
                                     .await;
 
+                            // Keep the raw transcript for the preview before
+                            // `transcription` is moved into the history entry.
+                            let raw_transcript = transcription.clone();
+
                             // Save to history if WAV was saved
                             if wav_saved {
                                 if let Err(err) = hm.save_entry(
@@ -602,6 +641,37 @@ impl ShortcutAction for TranscribeAction {
                             if processed.final_text.is_empty() {
                                 utils::hide_recording_overlay(&ah);
                                 change_tray_icon(&ah, TrayIconState::Idle);
+                            } else if should_preview_before_paste(&ah, post_process) {
+                                // Preview-first: hand the text to the editable
+                                // preview window instead of auto-pasting.
+                                utils::hide_recording_overlay(&ah);
+                                change_tray_icon(&ah, TrayIconState::Idle);
+                                let final_text = processed.final_text.clone();
+                                let shown = crate::preview_panel::show_preview(
+                                    &ah,
+                                    processed.final_text,
+                                    raw_transcript,
+                                    "Mode 2 · Structured output".to_string(),
+                                );
+                                if shown {
+                                    // Keep the coordinator in `Processing` until
+                                    // the user resolves the preview; the
+                                    // preview commands notify it finished.
+                                    finish_guard.disarm();
+                                } else {
+                                    // Preview couldn't be shown. Never drop the
+                                    // text: copy it to the clipboard (so ⌘V
+                                    // recovers it) and surface the shared
+                                    // paste-error toast. The guard stays armed,
+                                    // so the pipeline returns to idle.
+                                    if let Err(e) = ah.clipboard().write_text(final_text) {
+                                        error!(
+                                            "Failed to copy preview fallback text to clipboard: {}",
+                                            e
+                                        );
+                                    }
+                                    let _ = ah.emit("paste-error", ());
+                                }
                             } else {
                                 let ah_clone = ah.clone();
                                 let paste_time = Instant::now();

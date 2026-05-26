@@ -23,6 +23,17 @@ pub struct CliArgs {
     #[arg(long)]
     pub cancel: bool,
 
+    /// Override the selected post-process prompt id before --toggle-post-process.
+    /// Persists the selection in settings (CLI flag is intentionally durable here so
+    /// concurrent shortcuts can each route to their own prompt deterministically).
+    #[arg(long)]
+    pub prompt_id: Option<String>,
+
+    /// Override the post-process model for the active provider before --toggle-post-process.
+    /// Persists the selection in settings.
+    #[arg(long)]
+    pub model: Option<String>,
+
     /// Enable debug mode with verbose logging
     #[arg(long)]
     pub debug: bool,

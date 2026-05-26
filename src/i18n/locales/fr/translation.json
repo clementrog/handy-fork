@@ -607,6 +607,26 @@
   },
   "overlay": {
     "transcribing": "Transcription...",
-    "processing": "Traitement..."
+    "processing": "Traitement...",
+    "rewriting": "Réécriture...",
+    "starting": "Démarrage du micro",
+    "listening": "À l'écoute",
+    "hearing": "Je vous entends",
+    "silence": "Silence",
+    "noSignal": "Aucun signal — vérifiez le micro"
+  },
+  "preview": {
+    "title": "Vérifier avant insertion",
+    "finalLabel": "Texte final",
+    "showRaw": "Afficher la transcription brute",
+    "hideRaw": "Masquer la transcription brute",
+    "words": "{{count}} mots",
+    "lines": "{{count}} lignes",
+    "tokens": "~{{count}} jetons",
+    "paste": "Coller",
+    "copy": "Copier",
+    "copied": "Copié",
+    "cancel": "Annuler",
+    "hint": "Modifiez librement · ⌘↵ pour coller · Échap pour annuler"
   }
 }
