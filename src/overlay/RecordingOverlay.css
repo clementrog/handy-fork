@@ -144,6 +144,34 @@
   opacity: 1;
 }
 
+/* Grow the visible card to match the resized native window (overlay.rs:
+   OVERLAY_HEIGHT 78 + OVERLAY_SUBTITLE_EXTRA 34 = 112) so the draft band sits
+   inside the rounded card instead of overflowing it. */
+.recording-overlay.has-live-subtitles {
+  height: 112px;
+}
+
+/* Live draft subtitles: muted, temporary trust signal. Fixed height with a
+   two-line clamp so partial text can never resize or destabilize the overlay. */
+.live-subtitle {
+  height: 48px;
+  max-width: 230px;
+  color: #b8bdc4;
+  font-style: italic;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  line-height: 15px;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  word-break: break-word;
+  opacity: 0.85;
+}
+
 .transcribing-text {
   color: white;
   font-size: 12px;

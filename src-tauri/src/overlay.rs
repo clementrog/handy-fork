@@ -34,6 +34,20 @@ tauri_panel! {
 
 const OVERLAY_WIDTH: f64 = 300.0;
 const OVERLAY_HEIGHT: f64 = 78.0;
+/// Extra height reserved for the live draft-subtitle band when the feature is
+/// active. The band is fixed-height (empty when there is no text) so subtitle
+/// updates never resize or shift the overlay.
+const OVERLAY_SUBTITLE_EXTRA: f64 = 34.0;
+
+/// Current overlay height, accounting for the live-subtitle band when the
+/// experimental feature is enabled and available.
+fn overlay_height(app_handle: &AppHandle) -> f64 {
+    if crate::live_transcription::is_enabled(app_handle) {
+        OVERLAY_HEIGHT + OVERLAY_SUBTITLE_EXTRA
+    } else {
+        OVERLAY_HEIGHT
+    }
+}
 
 #[cfg(target_os = "macos")]
 const OVERLAY_TOP_OFFSET: f64 = 46.0;
@@ -215,7 +229,7 @@ fn calculate_overlay_position(app_handle: &AppHandle) -> Option<(f64, f64)> {
     let y = match settings.overlay_position {
         OverlayPosition::Top => monitor_y + OVERLAY_TOP_OFFSET,
         OverlayPosition::Bottom | OverlayPosition::None => {
-            monitor_y + monitor_height - OVERLAY_HEIGHT - OVERLAY_BOTTOM_OFFSET
+            monitor_y + monitor_height - overlay_height(app_handle) - OVERLAY_BOTTOM_OFFSET
         }
     };
 
@@ -245,7 +259,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
     )
     .title("Recording")
     .resizable(false)
-    .inner_size(OVERLAY_WIDTH, OVERLAY_HEIGHT)
+    .inner_size(OVERLAY_WIDTH, overlay_height(app_handle))
     .shadow(false)
     .maximizable(false)
     .minimizable(false)
@@ -296,7 +310,7 @@ pub fn create_recording_overlay(app_handle: &AppHandle) {
             .level(PanelLevel::Status)
             .size(tauri::Size::Logical(tauri::LogicalSize {
                 width: OVERLAY_WIDTH,
-                height: OVERLAY_HEIGHT,
+                height: overlay_height(app_handle),
             }))
             .has_shadow(false)
             .transparent(true)
@@ -326,6 +340,8 @@ struct OverlayPayload {
     state: String,
     mode_label: String,
     mic_name: String,
+    // When true, the overlay reserves and renders the live draft-subtitle band.
+    live_subtitles: bool,
 }
 
 /// Human-readable name of the microphone the next recording will use.
@@ -359,6 +375,18 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str, post_process: bool) {
         return;
     }
 
+    let live_subtitles = crate::live_transcription::is_enabled(app_handle);
+
+    // Resize before positioning so the bottom-anchored overlay accounts for the
+    // (possibly taller) live-subtitle layout. Done on every show so toggling the
+    // experimental setting takes effect without a restart.
+    if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
+        let _ = overlay_window.set_size(tauri::Size::Logical(tauri::LogicalSize {
+            width: OVERLAY_WIDTH,
+            height: overlay_height(app_handle),
+        }));
+    }
+
     update_overlay_position(app_handle);
 
     if let Some(overlay_window) = app_handle.get_webview_window("recording_overlay") {
@@ -372,6 +400,7 @@ fn show_overlay_state(app_handle: &AppHandle, state: &str, post_process: bool) {
             state: state.to_string(),
             mode_label: mode_label(app_handle, post_process),
             mic_name: mic_name(app_handle),
+            live_subtitles,
         };
         let _ = overlay_window.emit("show-overlay", payload);
     }

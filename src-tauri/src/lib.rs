@@ -8,6 +8,7 @@ mod clipboard;
 mod commands;
 mod helpers;
 mod input;
+mod live_transcription;
 mod llm_client;
 mod managers;
 mod overlay;
@@ -593,6 +594,9 @@ pub fn run(cli_args: CliArgs) {
             let app_handle = app.handle().clone();
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
             app.manage(preview_focus::PreviewFocus::default());
+
+            // Give the live-subtitle bridge an app handle for emitting events.
+            live_transcription::init(&app_handle);
 
             initialize_core_logic(&app_handle);
 

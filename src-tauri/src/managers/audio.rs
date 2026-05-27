@@ -135,6 +135,12 @@ fn create_audio_recorder(
             move |levels| {
                 utils::emit_levels(&app_handle, &levels);
             }
+        })
+        // Stream raw frames to the live draft-subtitle transcriber. This is a
+        // no-op unless a live session is active, and never affects the buffer
+        // handed to the final transcription pipeline.
+        .with_chunk_callback(|frame| {
+            crate::live_transcription::feed(frame);
         });
 
     Ok(recorder)
@@ -405,6 +411,9 @@ impl AudioRecordingManager {
                         binding_id: binding_id.to_string(),
                     };
                     debug!("Recording started for binding {binding_id}");
+                    // Best-effort: begin live draft subtitles alongside the
+                    // recording. Gated/no-op when the feature is unavailable.
+                    crate::live_transcription::start_session(&self.app_handle);
                     return Ok(());
                 }
             }
@@ -433,6 +442,10 @@ impl AudioRecordingManager {
             } if active == binding_id => {
                 *state = RecordingState::Idle;
                 drop(state);
+
+                // Stop live subtitles immediately; the final transcription
+                // pipeline below is unaffected.
+                crate::live_transcription::stop_session();
 
                 // Optionally keep recording for a bit longer to capture trailing audio
                 let settings = get_settings(&self.app_handle);
@@ -496,6 +509,8 @@ impl AudioRecordingManager {
         if let RecordingState::Recording { .. } = *state {
             *state = RecordingState::Idle;
             drop(state);
+
+            crate::live_transcription::stop_session();
 
             if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
                 let _ = rec.stop(); // Discard the result

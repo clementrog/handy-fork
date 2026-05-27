@@ -18,7 +18,14 @@ type OverlayPayload =
       state: OverlayState;
       modeLabel?: string;
       micName?: string;
+      liveSubtitles?: boolean;
     };
+
+// Partial/final draft-subtitle update emitted by the backend while recording.
+type LiveSubtitlePayload = {
+  text: string;
+  isFinal: boolean;
+};
 
 // Derived recording sub-states surfaced to the user as trust signals.
 type MicState = "starting" | "listening" | "hearing" | "silence" | "nosignal";
@@ -49,6 +56,10 @@ const RecordingOverlay: React.FC = () => {
   const [levels, setLevels] = useState<number[]>(Array(BAR_COUNT).fill(0));
   const [micState, setMicState] = useState<MicState>("starting");
   const [elapsedMs, setElapsedMs] = useState(0);
+  // Live draft subtitles: a temporary trust signal only. Never pasted, never
+  // part of the final transcription.
+  const [liveSubtitlesEnabled, setLiveSubtitlesEnabled] = useState(false);
+  const [liveSubtitle, setLiveSubtitle] = useState("");
 
   const smoothedLevelsRef = useRef<number[]>(Array(BAR_COUNT).fill(0));
   // Adaptive peak: tracks the loudest recent energy and decays slowly, so the
@@ -82,16 +93,20 @@ const RecordingOverlay: React.FC = () => {
           setState(payload);
           setModeLabel("Raw transcription");
           setMicName("");
+          setLiveSubtitlesEnabled(false);
         } else {
           setState(payload.state);
           setModeLabel(payload.modeLabel || "Raw transcription");
           setMicName(payload.micName || "");
+          setLiveSubtitlesEnabled(Boolean(payload.liveSubtitles));
         }
         if (
           (typeof payload === "string" ? payload : payload.state) ===
           "recording"
         ) {
           resetRecordingTrust();
+          // Clear any stale draft text from a previous recording.
+          setLiveSubtitle("");
         }
         setIsVisible(true);
       });
@@ -99,7 +114,17 @@ const RecordingOverlay: React.FC = () => {
       // Listen for hide-overlay event from Rust
       const unlistenHide = await listen("hide-overlay", () => {
         setIsVisible(false);
+        // Drop the draft subtitle as soon as recording stops or the preview opens.
+        setLiveSubtitle("");
       });
+
+      // Listen for live draft-subtitle updates (partial guesses while recording)
+      const unlistenSubtitle = await listen<LiveSubtitlePayload>(
+        "live-subtitle",
+        (event) => {
+          setLiveSubtitle(event.payload.text);
+        },
+      );
 
       // Listen for mic-level updates (vocal-band spectrum buckets from Rust)
       const unlistenLevel = await listen<number[]>("mic-level", (event) => {
@@ -134,6 +159,7 @@ const RecordingOverlay: React.FC = () => {
         unlistenShow();
         unlistenHide();
         unlistenLevel();
+        unlistenSubtitle();
       };
     };
 
@@ -180,7 +206,9 @@ const RecordingOverlay: React.FC = () => {
   return (
     <div
       dir={direction}
-      className={`recording-overlay ${isVisible ? "fade-in" : ""}`}
+      className={`recording-overlay ${isVisible ? "fade-in" : ""} ${
+        liveSubtitlesEnabled ? "has-live-subtitles" : ""
+      }`}
     >
       <div className="overlay-left">{getIcon()}</div>
 
@@ -204,10 +232,24 @@ const RecordingOverlay: React.FC = () => {
                 ))}
               </div>
             </div>
-            <div className="status-meta">
-              <span className="status-word">{t(MIC_STATE_KEY[micState])}</span>
-              {micName && <span className="mic-name">{micName}</span>}
-            </div>
+            {/* When live subtitles are active the draft text becomes the
+                primary trust signal, so we drop the state/mic-name row to free
+                vertical room (state is still conveyed by the dot + meter). */}
+            {!liveSubtitlesEnabled && (
+              <div className="status-meta">
+                <span className="status-word">
+                  {t(MIC_STATE_KEY[micState])}
+                </span>
+                {micName && <span className="mic-name">{micName}</span>}
+              </div>
+            )}
+            {liveSubtitlesEnabled && (
+              // Fixed-height draft band: rendered even when empty so incoming
+              // text never resizes or shifts the overlay. Draft/temporary only.
+              <div className="live-subtitle" aria-hidden={!liveSubtitle}>
+                {liveSubtitle}
+              </div>
+            )}
           </>
         )}
         {state === "transcribing" && (
