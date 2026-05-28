@@ -13,6 +13,68 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 const PREVIEW_WIDTH: f64 = 600.0;
 const PREVIEW_HEIGHT: f64 = 440.0;
 
+/// Are we currently executing on the AppKit main thread?
+#[cfg(target_os = "macos")]
+fn on_main_thread() -> bool {
+    objc2::MainThreadMarker::new().is_some()
+}
+
+/// Run `f` on the main thread and return its result.
+///
+/// AppKit (`NSWorkspace`, `NSRunningApplication`) must be touched from the main
+/// thread. Callers here run on worker threads (the async transcription pipeline
+/// for show, command handlers for hide), so by default we hop to the main
+/// thread and wait briefly for the result. If we are *already* on the main
+/// thread we run inline — dispatching-and-waiting there would deadlock, so this
+/// fast path makes the helper safe regardless of caller thread.
+#[cfg(target_os = "macos")]
+fn run_on_main_sync<T, F>(app_handle: &AppHandle, f: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    if on_main_thread() {
+        return Some(f());
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    if app_handle
+        .run_on_main_thread(move || {
+            let _ = tx.send(f());
+        })
+        .is_err()
+    {
+        return None;
+    }
+    rx.recv_timeout(std::time::Duration::from_millis(500)).ok()
+}
+
+/// Capture the frontmost-app PID on the main thread (see [`run_on_main_sync`]).
+fn capture_frontmost_pid_main(app_handle: &AppHandle) -> Option<i32> {
+    #[cfg(target_os = "macos")]
+    {
+        run_on_main_sync(app_handle, crate::preview_focus::capture_frontmost_pid).flatten()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app_handle;
+        crate::preview_focus::capture_frontmost_pid()
+    }
+}
+
+/// Activate the app with the given PID on the main thread (best-effort).
+fn activate_pid_main(app_handle: &AppHandle, pid: i32) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = run_on_main_sync(app_handle, move || {
+            crate::preview_focus::activate_pid(pid);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app_handle, pid);
+    }
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PreviewPayload {
@@ -84,8 +146,9 @@ pub fn show_preview(
     // at window creation) because the target app is frontmost at this point —
     // the overlay is non-activating and Handy itself runs in the tray.
     if let Some(state) = app_handle.try_state::<crate::preview_focus::PreviewFocus>() {
+        let pid = capture_frontmost_pid_main(app_handle);
         if let Ok(mut guard) = state.0.lock() {
-            *guard = crate::preview_focus::capture_frontmost_pid();
+            *guard = pid;
         }
     }
 
@@ -133,7 +196,8 @@ pub fn hide_preview(app_handle: &AppHandle) {
     // their app). Single-use: `take()` clears it for the next preview.
     if let Some(state) = app_handle.try_state::<crate::preview_focus::PreviewFocus>() {
         if let Some(pid) = state.0.lock().ok().and_then(|mut g| g.take()) {
-            crate::preview_focus::activate_pid(pid);
+            // AppKit activation must run on the main thread; best-effort.
+            activate_pid_main(app_handle, pid);
         }
     }
     if let Some(c) = app_handle.try_state::<crate::TranscriptionCoordinator>() {

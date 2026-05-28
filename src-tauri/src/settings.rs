@@ -172,10 +172,14 @@ pub enum KeyboardImplementation {
 
 impl Default for KeyboardImplementation {
     fn default() -> Self {
-        #[cfg(target_os = "linux")]
-        return KeyboardImplementation::Tauri;
-        #[cfg(not(target_os = "linux"))]
-        return KeyboardImplementation::HandyKeys;
+        // Tauri is the safe default on every platform. It uses the OS hotkey
+        // registration API (e.g. Carbon RegisterEventHotKey on macOS) and does
+        // NOT route the whole input stream through this process. HandyKeys
+        // installs an active session-wide CGEventTap that can swallow events —
+        // powerful, but if this process stalls while the tap is live, ALL
+        // keyboard/click input freezes system-wide. Treat HandyKeys as an
+        // advanced, explicit opt-in, not the default.
+        KeyboardImplementation::Tauri
     }
 }
 
