@@ -20,6 +20,10 @@ KC="$HOME/Library/Keychains/handy-codesign.keychain-db"
 KCPW="handy-codesign"
 CN="Handy Local Codesign"
 APP="${1:-/Applications/Handy.app}"
+# Entitlements must be re-applied on every sign: with hardened runtime
+# (--options runtime), a bundle missing com.apple.security.device.audio-input
+# is silently denied mic access by macOS with NO permission prompt.
+ENT="$(cd "$(dirname "$0")/.." && pwd)/src-tauri/Entitlements.plist"
 
 if security find-identity -v -p codesigning | grep -q "$CN"; then
   echo "==> Identity '$CN' already exists, skipping creation."
@@ -66,8 +70,13 @@ EOF
     echo "    (trust step skipped/declined — signing may still work)"
 fi
 
-echo "==> Signing $APP ..."
+# Unlock unconditionally: on re-runs the creation block above is skipped, so the
+# keychain may be locked (errSecInternalComponent at sign time otherwise).
+security unlock-keychain -p "$KCPW" "$KC"
+
+echo "==> Signing $APP (with $ENT) ..."
 codesign --force --deep --options runtime \
+  --entitlements "$ENT" \
   --sign "$CN" "$APP"
 
 echo "==> Verifying signature ..."
@@ -75,9 +84,10 @@ codesign -dv "$APP" 2>&1 | grep -iE "Authority|Identifier|Signature|TeamIdentifi
 
 echo
 echo "Done. Next: reset + re-grant TCC ONCE so the grant binds to this cert:"
+echo "  tccutil reset Microphone com.pais.handy"
 echo "  tccutil reset Accessibility com.pais.handy"
 echo "  tccutil reset ListenEvent com.pais.handy"
-echo "  open -a Handy   # then enable Handy in Accessibility + Input Monitoring"
+echo "  open -a Handy   # then re-grant Microphone + Accessibility + Input Monitoring"
 echo
 echo "After every future rebuild, just re-sign before using:"
 echo "  bash scripts/setup-local-signing.sh"
