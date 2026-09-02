@@ -53,6 +53,14 @@ const RecordingOverlay: React.FC = () => {
   const direction = getLanguageDirection(i18n.language);
 
   useEffect(() => {
+    // The listeners are registered asynchronously, so the effect can't return
+    // their teardown directly. Park it in `cleanup` and honour a disposal that
+    // lands mid-registration, otherwise every remount (StrictMode's dev
+    // double-mount, HMR) leaves a second live listener behind — and the
+    // subtitle handler below accumulates, so a duplicate one doubles the text.
+    let disposed = false;
+    let cleanup: (() => void) | undefined;
+
     const setupEventListeners = async () => {
       const unlistenShow = await listen("show-overlay", async (event) => {
         const overlayState = event.payload as OverlayState;
@@ -141,7 +149,7 @@ const RecordingOverlay: React.FC = () => {
         },
       );
 
-      return () => {
+      cleanup = () => {
         unlistenShow();
         unlistenHide();
         unlistenReady();
@@ -150,9 +158,14 @@ const RecordingOverlay: React.FC = () => {
         unlistenPhase();
         unlistenSubtitle();
       };
+      if (disposed) cleanup();
     };
 
     setupEventListeners();
+    return () => {
+      disposed = true;
+      cleanup?.();
+    };
   }, []);
 
   // Elapsed capture timer starts only once microphone samples are flowing.
