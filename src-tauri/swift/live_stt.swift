@@ -156,6 +156,19 @@ private final class LiveSTTSession {
                 // oldest first, before any live frame.
                 self.flushPending()
 
+                // The flush converts and yields audio, so stop() can land
+                // during it — it returns early, but everything below would
+                // still spin up a results task and start an analyzer that
+                // nothing is left to finalize.
+                self.stateLock.lock()
+                let stopped = self.finished
+                self.stateLock.unlock()
+                if stopped || Task.isCancelled {
+                    continuation.finish()
+                    logLive("session stopped during flush; not starting the analyzer")
+                    return
+                }
+
                 // Consume results and forward them to the C callback.
                 self.resultsTask = Task { [weak self] in
                     guard let self else { return }

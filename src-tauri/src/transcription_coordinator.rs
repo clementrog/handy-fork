@@ -713,14 +713,11 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
 /// recording started after it had already cancelled the capture it could see.
 fn abandon_recording(app: &AppHandle) {
     debug!("Cancel found a live recording; abandoning it");
-    if let Some(rm) = app.try_state::<Arc<AudioRecordingManager>>() {
-        rm.cancel_recording();
-    }
-    if let Some(tm) = app.try_state::<Arc<crate::managers::transcription::TranscriptionManager>>() {
-        tm.cancel_stream();
-    }
-    crate::utils::hide_recording_overlay(app);
-    crate::tray::set_tray_state(app, crate::tray::TrayIconState::Idle);
+    // The recording really ran — it registered the dynamic Escape binding and
+    // bound this action's CLI routing — so it needs the same cleanup as any
+    // other cancellation. Everything except notifying the coordinator, which
+    // is the command being handled right now.
+    crate::utils::cancel_pipeline_cleanup(app);
 }
 
 /// Execute a start effect; returns whether recording actually began, so the

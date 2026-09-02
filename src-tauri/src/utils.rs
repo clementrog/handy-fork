@@ -81,35 +81,57 @@ fn native_windows_machine() -> Option<u16> {
     }
 }
 
-/// Centralized cancellation function that can be called from anywhere in the app.
-/// Handles cancelling both recording and transcription operations and updates UI state.
-pub fn cancel_current_operation(app: &AppHandle) {
-    info!("Initiating operation cancellation...");
-
-    // Unregister the cancel shortcut asynchronously
+/// Everything cancelling a dictation has to undo, whoever initiated it.
+///
+/// Kept separate from [`cancel_current_operation`] so the coordinator can run
+/// the identical cleanup when *it* abandons a recording, without re-queueing
+/// the Cancel command it is already handling. Skipping any of this leaves real
+/// residue: the dynamic Escape binding stays registered globally, CLI routing
+/// stays bound and lands on the next dictation, and a model the user asked to
+/// unload immediately stays resident.
+pub(crate) fn cancel_pipeline_cleanup(app: &AppHandle) {
+    // Unregister the cancel shortcut asynchronously (also drops the Secure
+    // Input fallback registration).
     shortcut::unregister_cancel_shortcut(app);
 
     // Cancel any ongoing recording
-    let audio_manager = app.state::<Arc<AudioRecordingManager>>();
-    let recording_was_active = audio_manager.is_recording();
-    audio_manager.cancel_recording();
+    if let Some(audio_manager) = app.try_state::<Arc<AudioRecordingManager>>() {
+        audio_manager.cancel_recording();
+    }
+
+    let tm = app.try_state::<Arc<TranscriptionManager>>();
 
     // Abandon any live streaming transcription
-    let tm = app.state::<Arc<TranscriptionManager>>();
-    tm.cancel_stream();
+    if let Some(tm) = &tm {
+        tm.cancel_stream();
+    }
 
     // Update tray icon and hide overlay
     set_tray_state(app, crate::tray::TrayIconState::Idle);
     hide_recording_overlay(app);
 
     // Unload model if immediate unload is enabled
-    tm.maybe_unload_immediately("cancellation");
+    if let Some(tm) = &tm {
+        tm.maybe_unload_immediately("cancellation");
+    }
 
     // A CLI override was issued for the action just cancelled; drop it so it
     // can't silently apply to an unrelated later one.
     if let Some(overrides) = app.try_state::<crate::settings::PostProcessOverrides>() {
         overrides.clear();
     }
+}
+
+/// Centralized cancellation function that can be called from anywhere in the app.
+/// Handles cancelling both recording and transcription operations and updates UI state.
+pub fn cancel_current_operation(app: &AppHandle) {
+    info!("Initiating operation cancellation...");
+
+    // Sampled before the cleanup stops it, so the coordinator learns what was
+    // running when the user asked to cancel.
+    let recording_was_active = app.state::<Arc<AudioRecordingManager>>().is_recording();
+
+    cancel_pipeline_cleanup(app);
 
     // Notify coordinator so it can keep lifecycle state coherent.
     if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
