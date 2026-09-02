@@ -471,18 +471,26 @@ impl CoordinatorState {
         None
     }
 
-    fn on_cancel(&mut self, recording_was_active: bool) {
+    /// Returns whether a recording is live *now*, at the moment the cancel is
+    /// processed, and so must be stopped by the executor.
+    ///
+    /// `recording_was_active` was sampled when the cancel was issued, which can
+    /// be much earlier: a `ProcessingFinished` queued ahead of this command can
+    /// start a remembered press in between (a preview resolving, say). That
+    /// recording began after the caller already cancelled the capture, so
+    /// nothing else will ever stop it.
+    fn on_cancel(&mut self, recording_was_active: bool) -> bool {
         self.pending_release = None;
         // An explicit cancel abandons any remembered start too — the user
         // asked for silence, not a deferred recording.
         self.pending_press = None;
+        let recording_now = matches!(self.stage, Stage::Recording(_));
         // Don't reset during processing — wait for the pipeline to finish.
-        if !matches!(self.stage, Stage::Processing)
-            && (recording_was_active || matches!(self.stage, Stage::Recording(_)))
-        {
+        if !matches!(self.stage, Stage::Processing) && (recording_was_active || recording_now) {
             self.stage = Stage::Idle;
             self.hold = None;
         }
+        recording_now
     }
 
     fn on_processing_finished(&mut self) -> Option<Effect> {
@@ -589,7 +597,11 @@ impl TranscriptionCoordinator {
                         }
                         Command::Cancel {
                             recording_was_active,
-                        } => state.on_cancel(recording_was_active),
+                        } => {
+                            if state.on_cancel(recording_was_active) {
+                                abandon_recording(&app);
+                            }
+                        }
                         Command::ProcessingFinished => {
                             if let Some(effect) = state.on_processing_finished() {
                                 run_effect(&app, &mut state, effect);
@@ -692,6 +704,23 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
             hotkey_string,
         } => stop(app, &binding_id, &hotkey_string),
     }
+}
+
+/// Stop a recording that is still live when a cancel is processed.
+///
+/// Cancels the capture directly rather than re-entering
+/// `cancel_current_operation` — that is what queued this command, and this
+/// recording started after it had already cancelled the capture it could see.
+fn abandon_recording(app: &AppHandle) {
+    debug!("Cancel found a live recording; abandoning it");
+    if let Some(rm) = app.try_state::<Arc<AudioRecordingManager>>() {
+        rm.cancel_recording();
+    }
+    if let Some(tm) = app.try_state::<Arc<crate::managers::transcription::TranscriptionManager>>() {
+        tm.cancel_stream();
+    }
+    crate::utils::hide_recording_overlay(app);
+    crate::tray::set_tray_state(app, crate::tray::TrayIconState::Idle);
 }
 
 /// Execute a start effect; returns whether recording actually began, so the
@@ -1011,6 +1040,52 @@ mod tests {
             state.on_processing_finished().is_none(),
             "a forgotten press must not start a recording later"
         );
+    }
+
+    /// The exact race: a preview keeps the pipeline busy, a press is
+    /// remembered behind it, the user resolves the preview (queuing a drain),
+    /// and the cancel they issued while nothing was recording is processed only
+    /// after that drain has started a recording. The cancel sampled
+    /// `recording_was_active = false`, so unless it looks at the state it finds
+    /// now, that recording is left running with nothing able to stop it.
+    #[test]
+    fn cancel_stops_a_recording_started_by_a_queued_drain() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Processing;
+
+        // A press arrives while the preview still holds the pipeline.
+        assert!(state.on_input(toggle_input(true), Instant::now()).is_none());
+
+        // Preview wins the race: draining starts the remembered press.
+        assert!(matches!(
+            state.on_processing_finished(),
+            Some(Effect::Start { .. })
+        ));
+        assert!(matches!(state.stage, Stage::Recording(_)));
+
+        // Now the cancel lands, still carrying the state from when it was issued.
+        assert!(
+            state.on_cancel(false),
+            "the cancel must abandon the recording it finds live"
+        );
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    /// The ordinary case still reports the live recording, and an idle cancel
+    /// has nothing to abandon.
+    #[test]
+    fn cancel_reports_only_a_recording_that_is_live_now() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Recording(BINDING.to_string());
+        assert!(state.on_cancel(true));
+
+        let mut state = CoordinatorState::new();
+        assert!(!state.on_cancel(false), "nothing to abandon when idle");
+
+        // Processing with no recording: the pipeline finishes on its own.
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Processing;
+        assert!(!state.on_cancel(false));
     }
 
     /// Cancelling abandons the remembered press, routing included.

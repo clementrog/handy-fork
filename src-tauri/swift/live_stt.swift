@@ -33,9 +33,16 @@ private final class LiveSTTSession {
     private var resultsTask: Task<Void, Never>?
     private var setupTask: Task<Void, Never>?
     private var finished = false
-    // Guards `continuation` and `pendingSamples`: audio is fed from the capture
-    // thread while setup completes on a Task.
+    // Guards `continuation`, `pendingSamples`, `liveFeedReady` and `finished`:
+    // audio is fed from the capture thread while setup completes on a Task.
     private let stateLock = NSLock()
+    // Serialises conversion + yield. AVAudioConverter is not thread-safe and
+    // the pre-roll flush (setup Task) can overlap a live feed (capture thread).
+    private let submitLock = NSLock()
+    // Live audio goes straight through only once the pre-roll has been fully
+    // handed over. Until then feeds keep buffering, so nothing captured later
+    // can reach the analyzer ahead of audio captured earlier.
+    private var liveFeedReady = false
     // Audio captured before the analyzer was ready. Setup is asynchronous
     // (locale resolution, asset checks, format negotiation), so dropping it
     // would cost the user the first word of every dictation.
@@ -134,6 +141,15 @@ private final class LiveSTTSession {
 
                 let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
                 self.stateLock.lock()
+                // stop() may have run while this setup was awaiting; Task
+                // cancellation is cooperative, so check explicitly rather than
+                // installing a continuation nobody will ever finish.
+                if self.finished {
+                    self.stateLock.unlock()
+                    continuation.finish()
+                    logLive("setup finished after the session was stopped; discarding it")
+                    return
+                }
                 self.continuation = continuation
                 self.stateLock.unlock()
                 // Hand over everything captured while this setup was running,
@@ -169,7 +185,7 @@ private final class LiveSTTSession {
         guard len > 0 else { return }
 
         stateLock.lock()
-        if continuation == nil {
+        if !liveFeedReady {
             pendingSamples.append(contentsOf: UnsafeBufferPointer(start: samples, count: len))
             let overflow = pendingSamples.count - LiveSTTSession.maxPendingSamples
             if overflow > 0 {
@@ -191,21 +207,50 @@ private final class LiveSTTSession {
         submit(Array(UnsafeBufferPointer(start: samples, count: len)))
     }
 
-    /// Hand the audio buffered during setup to the analyzer, oldest first.
+    /// Hand the audio buffered during setup to the analyzer, oldest first, and
+    /// only then open the live path.
+    ///
+    /// Feeds arriving mid-flush keep buffering (`liveFeedReady` is still false)
+    /// and are picked up by the next turn of this loop, so a frame captured
+    /// during the handover can never overtake the pre-roll in front of it. The
+    /// flag flips under the same lock acquisition that finds the buffer empty,
+    /// leaving no gap.
     private func flushPending() {
-        stateLock.lock()
-        let pending = pendingSamples
-        pendingSamples = []
-        stateLock.unlock()
+        var flushed = 0
+        while true {
+            stateLock.lock()
+            if finished {
+                stateLock.unlock()
+                return
+            }
+            if pendingSamples.isEmpty {
+                liveFeedReady = true
+                stateLock.unlock()
+                if flushed > 0 {
+                    logLive("flushed \(flushed) samples captured before the analyzer was ready")
+                }
+                return
+            }
+            let chunk = pendingSamples
+            pendingSamples = []
+            stateLock.unlock()
 
-        guard !pending.isEmpty else { return }
-        logLive("flushing \(pending.count) samples captured before the analyzer was ready")
-        submit(pending)
+            flushed += chunk.count
+            submit(chunk)
+        }
     }
 
     /// Convert one chunk to the analyzer's format and yield it.
+    ///
+    /// Serialised: the converter is shared mutable state, and the pre-roll
+    /// flush runs on the setup Task while live audio arrives on the capture
+    /// thread. Takes `submitLock` before `stateLock` and never the reverse, so
+    /// the two locks cannot deadlock.
     private func submit(_ samples: [Float]) {
         guard !samples.isEmpty else { return }
+        submitLock.lock()
+        defer { submitLock.unlock() }
+
         stateLock.lock()
         let continuation = self.continuation
         stateLock.unlock()
@@ -252,9 +297,13 @@ private final class LiveSTTSession {
     }
 
     func stop() {
-        if finished { return }
-        finished = true
         stateLock.lock()
+        if finished {
+            stateLock.unlock()
+            return
+        }
+        finished = true
+        liveFeedReady = false
         continuation?.finish()
         continuation = nil
         pendingSamples = []

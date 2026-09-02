@@ -304,6 +304,20 @@ impl HandyKeysState {
     /// surface "restart required" rather than claim the switch was clean. The
     /// `StopTimedOut` state is latched so a later `restart` can't paper over it.
     pub fn shutdown(&self) -> Result<(), String> {
+        // A teardown that already timed out stays latched: the capture thread
+        // we never saw die may still hold an input listener, so no later
+        // shutdown may report a clean teardown either. Checked before
+        // `stop_recording`, which would now find no thread handle left and
+        // cheerfully return Ok.
+        if self.capture_teardown_failed.load(Ordering::SeqCst) {
+            error!("handy-keys shutdown refused: capture teardown is latched as failed");
+            if let Ok(mut mgr) = self.manager.lock() {
+                let _ = mgr.sender.send(ManagerCommand::Shutdown);
+                mgr.status = ManagerStatus::StopTimedOut;
+            }
+            return Err(Self::CAPTURE_TIMED_OUT_MSG.into());
+        }
+
         // Drop any in-flight UI key-capture listener first: it is a second
         // input listener that must not outlive the manager being torn down.
         // Fail closed if that can't be confirmed — we still ask the manager to
@@ -1133,7 +1147,52 @@ pub fn stop_handy_keys_recording(app: AppHandle) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_start_blocked, HandyKeysState, HookHealth};
+    use super::*;
+
+    /// A state whose manager is already stopped, so `shutdown` reaches its
+    /// result on the capture-teardown rules alone.
+    fn stopped_state() -> HandyKeysState {
+        let (tx, _rx) = mpsc::channel::<ManagerCommand>();
+        HandyKeysState {
+            manager: Mutex::new(ManagerChannel {
+                sender: tx,
+                status: ManagerStatus::Stopped,
+                generation: 0,
+            }),
+            recording_listener: Mutex::new(None),
+            recording_thread: Mutex::new(None),
+            is_recording: AtomicBool::new(false),
+            recording_binding_id: Mutex::new(None),
+            recording_running: Arc::new(AtomicBool::new(false)),
+            recording_generation: Arc::new(AtomicU64::new(0)),
+            capture_teardown_failed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn shutdown_is_clean_when_no_capture_teardown_failed() {
+        let state = stopped_state();
+        assert!(state.shutdown().is_ok());
+    }
+
+    /// A capture teardown that timed out earlier latches. Every later shutdown
+    /// must keep reporting the hazard rather than find an empty thread slot and
+    /// call it clean — the listener we never saw die may still be live.
+    #[test]
+    fn shutdown_rejects_while_a_capture_teardown_is_latched() {
+        let state = stopped_state();
+        state.capture_teardown_failed.store(true, Ordering::SeqCst);
+
+        assert_eq!(
+            state.shutdown().unwrap_err(),
+            HandyKeysState::CAPTURE_TIMED_OUT_MSG,
+            "a latched teardown can never be reported clean"
+        );
+        assert!(
+            state.shutdown().is_err(),
+            "and it stays latched until the app restarts"
+        );
+    }
 
     #[test]
     fn capture_starts_only_on_a_healthy_idle_hook() {
