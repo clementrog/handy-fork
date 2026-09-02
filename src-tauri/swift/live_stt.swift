@@ -72,32 +72,80 @@ private final class LiveSTTSession {
 
     /// SpeechTranscriber rejects bare language codes (e.g. "en") with an
     /// "unsupported locale" error — it only accepts region-qualified locales it
-    /// actually supports. Resolve the requested language to a supported locale:
-    /// prefer an exact BCP-47 match, then any supported locale sharing the same
-    /// language code (so "en" → "en-US", "fr" → "fr-FR").
+    /// actually supports. Resolve the requested language to a supported locale.
+    ///
+    /// Region candidates are tried best-first. The *language's own* region wins
+    /// over the locale's, because a region override (`en_US@rg=frzzzz` — US
+    /// English with French formats) otherwise asks for "en-FR", finds nothing,
+    /// and drops through to whatever supported English happened to be listed
+    /// first — which is how a US English user ended up on "en-ZA".
     fileprivate static func matchedLocale(for requested: Locale, in supported: [Locale]) -> Locale? {
         func find(_ identifier: String) -> Locale? {
             supported.first {
                 $0.identifier(.bcp47).caseInsensitiveCompare(identifier) == .orderedSame
             }
         }
-        // 1. Exact match on the requested locale (e.g. user picked "en-GB").
+        // 1. Exact match on the requested locale (e.g. the user picked "en-GB").
         if let exact = find(requested.identifier(.bcp47)) {
             return exact
         }
         guard let language = requested.language.languageCode?.identifier else {
             return nil
         }
-        // 2. Bare language code ("en"): prefer the system region so we land on
-        //    the user's expected variant (e.g. "en" + US system → "en-US")
-        //    instead of an arbitrary first match like "en-ZA".
-        if let region = Locale.current.region?.identifier,
-            let regional = find("\(language)-\(region)")
-        {
-            return regional
+
+        // Maximizing keeps the requested script, so "zh-Hant" resolves through
+        // zh-Hant-TW rather than through bare "zh", whose likely region is CN
+        // (Simplified). Writing system is not a preference we may silently swap.
+        let maximal = Locale.Language(identifier: requested.language.maximalIdentifier)
+        let script = requested.language.script?.identifier ?? maximal.script?.identifier
+
+        /// Whether a supported locale is written in the requested script.
+        /// Supported locales name a region but rarely a script ("zh-TW"), so
+        /// theirs is maximized too ("zh-Hant-TW" → Hant).
+        func matchesScript(_ locale: Locale) -> Bool {
+            guard let script else { return true }
+            let candidate =
+                locale.language.script?.identifier
+                ?? Locale.Language(identifier: locale.language.maximalIdentifier).script?
+                    .identifier
+            return candidate == nil || candidate == script
         }
-        // 3. Any supported locale sharing the language code.
-        return supported.first { $0.language.languageCode?.identifier == language }
+
+        var regions: [String] = []
+        func consider(_ region: String?) {
+            guard let region, !regions.contains(region) else { return }
+            regions.append(region)
+        }
+        // 2. The region carried by the language itself ("en_US" → US), which a
+        //    formats-only region override does not touch.
+        consider(requested.language.region?.identifier)
+        // 3. CLDR's likely region for the requested language and script
+        //    ("en" → US, "fr" → FR, "zh-Hant" → TW), so "auto" lands on the
+        //    expected variant.
+        consider(maximal.region?.identifier)
+        // 4. Only then the locale's own region, and the system's.
+        consider(requested.region?.identifier)
+        consider(Locale.current.region?.identifier)
+
+        for region in regions {
+            if let regional = find("\(language)-\(region)"), matchesScript(regional) {
+                return regional
+            }
+        }
+
+        // 5. Last resort: same language and script, sorted, so the choice is at
+        //    least deterministic rather than dependent on the order the OS
+        //    listed its locales.
+        let sameLanguage = supported
+            .filter { $0.language.languageCode?.identifier == language && matchesScript($0) }
+            .sorted { $0.identifier(.bcp47) < $1.identifier(.bcp47) }
+        if let fallback = sameLanguage.first {
+            logLive(
+                "no regional match for \(language) (tried \(regions)); "
+                    + "falling back to \(fallback.identifier(.bcp47))")
+            return fallback
+        }
+        return nil
     }
 
     func start() {
