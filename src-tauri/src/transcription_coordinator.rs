@@ -471,14 +471,19 @@ impl CoordinatorState {
         None
     }
 
-    /// Returns whether a recording is live *now*, at the moment the cancel is
-    /// processed, and so must be stopped by the executor.
+    /// Returns whether the executor still has to clean up a recording — that
+    /// is, one that began *after* the caller ran its own cleanup.
     ///
     /// `recording_was_active` was sampled when the cancel was issued, which can
     /// be much earlier: a `ProcessingFinished` queued ahead of this command can
     /// start a remembered press in between (a preview resolving, say). That
     /// recording began after the caller already cancelled the capture, so
     /// nothing else will ever stop it.
+    ///
+    /// When `recording_was_active` the caller has already cleaned that
+    /// recording up, so asking again would run the whole cancellation twice for
+    /// one cancel — unregistering the cancel shortcut, cancelling capture and
+    /// unloading the model a second time.
     fn on_cancel(&mut self, recording_was_active: bool) -> bool {
         self.pending_release = None;
         // An explicit cancel abandons any remembered start too — the user
@@ -490,7 +495,7 @@ impl CoordinatorState {
             self.stage = Stage::Idle;
             self.hold = None;
         }
-        recording_now
+        recording_now && !recording_was_active
     }
 
     fn on_processing_finished(&mut self) -> Option<Effect> {
@@ -1068,14 +1073,23 @@ mod tests {
         assert_eq!(state.stage, Stage::Idle);
     }
 
-    /// The ordinary case still reports the live recording, and an idle cancel
-    /// has nothing to abandon.
+    /// The ordinary case: the user cancels while recording, so the caller has
+    /// already cleaned that recording up before queueing this command. Asking
+    /// for cleanup again would run the whole cancellation twice for one cancel.
     #[test]
-    fn cancel_reports_only_a_recording_that_is_live_now() {
+    fn cancelling_an_active_recording_requests_no_second_cleanup() {
         let mut state = CoordinatorState::new();
         state.stage = Stage::Recording(BINDING.to_string());
-        assert!(state.on_cancel(true));
 
+        assert!(
+            !state.on_cancel(true),
+            "the caller already cleaned up the recording it cancelled"
+        );
+        assert_eq!(state.stage, Stage::Idle);
+    }
+
+    #[test]
+    fn cancel_requests_no_cleanup_when_nothing_is_recording() {
         let mut state = CoordinatorState::new();
         assert!(!state.on_cancel(false), "nothing to abandon when idle");
 
@@ -1083,6 +1097,11 @@ mod tests {
         let mut state = CoordinatorState::new();
         state.stage = Stage::Processing;
         assert!(!state.on_cancel(false));
+
+        // And an active recording reported by the caller stays the caller's.
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Recording(BINDING.to_string());
+        assert!(!state.on_cancel(true));
     }
 
     /// Cancelling abandons the remembered press, routing included.
