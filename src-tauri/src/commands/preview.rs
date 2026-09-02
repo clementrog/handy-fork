@@ -12,7 +12,7 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 /// Run one token-guarded preview command and apply its outcome to the window:
 /// a committed preview closes and releases the pipeline, a failed one stays
 /// open holding the text.
-fn resolve<F>(app: &AppHandle, token: u32, act: F) -> Resolution
+fn resolve<F>(app: &AppHandle, token: u32, edited_text: Option<String>, act: F) -> Resolution
 where
     F: FnOnce(&PreviewPayload) -> Result<(), String>,
 {
@@ -20,7 +20,7 @@ where
         log::error!("PreviewSession state missing; ignoring preview command");
         return Resolution::Ignored;
     };
-    let resolution = resolve_with(&session, token, act);
+    let resolution = resolve_with(&session, token, edited_text, act);
     match resolution {
         Resolution::Committed => commit_preview(app),
         Resolution::Restored => reopen_preview(app),
@@ -56,12 +56,12 @@ pub fn preview_pending(app: AppHandle) -> Option<PreviewPayload> {
 #[tauri::command]
 #[specta::specta]
 pub fn preview_copy(app: AppHandle, token: u32, text: String) -> Result<(), String> {
-    let write = |_: &PreviewPayload| {
+    let write = |payload: &PreviewPayload| {
         app.clipboard()
-            .write_text(text.clone())
+            .write_text(payload.final_text.clone())
             .map_err(|e| format!("Failed to copy to clipboard: {}", e))
     };
-    match resolve(&app, token, write) {
+    match resolve(&app, token, Some(text), write) {
         Resolution::Restored => Err("Failed to copy to clipboard".to_string()),
         _ => Ok(()),
     }
@@ -71,7 +71,7 @@ pub fn preview_copy(app: AppHandle, token: u32, text: String) -> Result<(), Stri
 #[tauri::command]
 #[specta::specta]
 pub fn preview_cancel(app: AppHandle, token: u32) {
-    resolve(&app, token, |_| Ok(()));
+    resolve(&app, token, None, |_| Ok(()));
 }
 
 /// Insert the (possibly edited) text into the previously active app.
@@ -87,7 +87,7 @@ pub fn preview_paste(app: AppHandle, token: u32, text: String) -> Result<(), Str
     // Pasting needs the preview hidden and focus handed back first, so it
     // commits up front; the delayed paste below keeps the text recoverable on
     // every failure path instead of reopening.
-    if resolve(&app, token, |_| Ok(())) != Resolution::Committed {
+    if resolve(&app, token, Some(text.clone()), |_| Ok(())) != Resolution::Committed {
         return Ok(());
     }
 

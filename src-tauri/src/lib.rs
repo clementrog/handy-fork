@@ -860,25 +860,27 @@ pub fn run(cli_args: CliArgs) {
     if !headless_mode {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             log::info!("single_instance handler fired with args: {:?}", args);
-            // `--prompt-id` / `--model` are runtime-only overrides for the
-            // action this invocation triggers: they are parked in managed state
-            // for the next post-processing run and never touch the settings
-            // store (see AGENTS.md, "CLI Parameters").
-            let override_ = crate::settings::PostProcessOverride {
-                prompt_id: crate::cli::cli_value(&args, "--prompt-id"),
-                model: crate::cli::cli_value(&args, "--model"),
-            };
-            if !override_.is_empty() {
-                log::info!("post-process overrides for this action: {:?}", override_);
-                if let Some(state) = app.try_state::<crate::settings::PostProcessOverrides>() {
-                    state.set(override_);
-                }
-            }
-
             if args.iter().any(|a| a == "--toggle-transcription") {
-                signal_handle::send_transcription_input(app, "transcribe", "CLI");
+                signal_handle::send_transcription_input(app, "transcribe", "CLI", None);
             } else if args.iter().any(|a| a == "--toggle-post-process") {
-                signal_handle::send_transcription_input(app, "transcribe_with_post_process", "CLI");
+                // `--prompt-id` / `--model` are runtime-only routing for THIS
+                // action: they ride along with the input, get bound to the
+                // recording it starts, and never touch the settings store (see
+                // AGENTS.md, "CLI Parameters"). They mean nothing without
+                // post-processing, so they are read only on this branch.
+                let route = crate::settings::PostProcessOverride {
+                    prompt_id: crate::cli::cli_value(&args, "--prompt-id"),
+                    model: crate::cli::cli_value(&args, "--model"),
+                };
+                if !route.is_empty() {
+                    log::info!("post-process routing for this action: {:?}", route);
+                }
+                signal_handle::send_transcription_input(
+                    app,
+                    "transcribe_with_post_process",
+                    "CLI",
+                    Some(route).filter(|r| !r.is_empty()),
+                );
             } else if args.iter().any(|a| a == "--cancel") {
                 crate::utils::cancel_current_operation(app);
             } else {

@@ -32,7 +32,7 @@ use log::{debug, error, info};
 use serde::Serialize;
 use specta::Type;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -151,6 +151,10 @@ pub struct HandyKeysState {
     recording_binding_id: Mutex<Option<String>>,
     /// Flag to stop recording loop
     recording_running: Arc<AtomicBool>,
+    /// Bumped for every capture session. A loop whose generation is stale exits
+    /// without touching the listener, so a thread left behind by a timed-out
+    /// teardown can never consume events meant for a later session.
+    recording_generation: Arc<AtomicU64>,
 }
 
 /// Key event sent to frontend during recording mode
@@ -185,6 +189,7 @@ impl HandyKeysState {
             is_recording: AtomicBool::new(false),
             recording_binding_id: Mutex::new(None),
             recording_running: Arc::new(AtomicBool::new(false)),
+            recording_generation: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -208,6 +213,7 @@ impl HandyKeysState {
             is_recording: AtomicBool::new(false),
             recording_binding_id: Mutex::new(None),
             recording_running: Arc::new(AtomicBool::new(false)),
+            recording_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -703,12 +709,15 @@ impl HandyKeysState {
 
         self.is_recording.store(true, Ordering::SeqCst);
         self.recording_running.store(true, Ordering::SeqCst);
+        // Claim this session's generation, retiring any loop still running from
+        // a previous one before it can read the listener installed above.
+        let generation = self.recording_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         // Start a thread to emit key events to the frontend
         let app_clone = app.clone();
         let recording_running = Arc::clone(&self.recording_running);
         let handle = thread::spawn(move || {
-            Self::recording_loop(app_clone, recording_running);
+            Self::recording_loop(app_clone, recording_running, generation);
         });
         if let Ok(mut slot) = self.recording_thread.lock() {
             *slot = Some(handle);
@@ -719,13 +728,20 @@ impl HandyKeysState {
     }
 
     /// Recording loop - emits key events to frontend during recording
-    fn recording_loop(app: AppHandle, running: Arc<AtomicBool>) {
+    fn recording_loop(app: AppHandle, running: Arc<AtomicBool>, generation: u64) {
         while running.load(Ordering::SeqCst) {
             let event = {
                 let state = match app.try_state::<HandyKeysState>() {
                     Some(s) => s,
                     None => break,
                 };
+                // Checked before every read: a later session may have installed
+                // its own listener while this loop was still winding down, and
+                // stealing its events would break shortcut capture.
+                if state.recording_generation.load(Ordering::SeqCst) != generation {
+                    debug!("Recording loop {generation} retired by a newer session");
+                    break;
+                }
                 let listener = state.recording_listener.lock().ok();
                 listener.as_ref().and_then(|l| l.as_ref()?.try_recv())
             };

@@ -264,21 +264,32 @@ pub enum Resolution {
     Restored,
 }
 
-/// Claim `token`, run `act`, and either commit the preview or hand it back.
+/// Claim `token`, adopt the user's `edited_text`, run `act`, and either commit
+/// the preview or hand it back.
 ///
 /// This is the whole one-shot contract in one place: the claim is atomic, so
 /// only the first of two racing commands runs `act` at all, and a failing `act`
 /// leaves the preview pending instead of destroying the only copy of the text.
 /// Only [`Resolution::Committed`] releases the pipeline, so the coordinator is
 /// notified exactly once per preview.
-pub(crate) fn resolve_with<F>(session: &PreviewSession, token: u32, act: F) -> Resolution
+pub(crate) fn resolve_with<F>(
+    session: &PreviewSession,
+    token: u32,
+    edited_text: Option<String>,
+    act: F,
+) -> Resolution
 where
     F: FnOnce(&PreviewPayload) -> Result<(), String>,
 {
-    let Some(payload) = session.claim(token) else {
+    let Some(mut payload) = session.claim(token) else {
         log::debug!("Ignoring preview command with stale or duplicate token {token}");
         return Resolution::Ignored;
     };
+    // Adopt the text the user actually has in front of them, so a restore after
+    // a failed command hands back their edits rather than the original draft.
+    if let Some(text) = edited_text {
+        payload.final_text = text;
+    }
     match act(&payload) {
         Ok(()) => Resolution::Committed,
         Err(e) => {
@@ -340,7 +351,7 @@ mod tests {
         act: impl FnOnce(&PreviewPayload) -> Result<(), String>,
         count: &mut u32,
     ) -> Resolution {
-        let r = resolve_with(session, token, act);
+        let r = resolve_with(session, token, None, act);
         if r == Resolution::Committed {
             *count += 1;
         }
@@ -380,15 +391,15 @@ mod tests {
         let old = s.open(payload()).expect("open");
         let new = s.open(payload()).expect("open");
         assert_ne!(old.token, new.token);
-        assert_eq!(resolve_with(&s, old.token, ok), Resolution::Ignored);
-        assert_eq!(resolve_with(&s, new.token, ok), Resolution::Committed);
+        assert_eq!(resolve_with(&s, old.token, None, ok), Resolution::Ignored);
+        assert_eq!(resolve_with(&s, new.token, None, ok), Resolution::Committed);
     }
 
     #[test]
     fn unknown_token_never_resolves() {
         let s = PreviewSession::default();
-        assert_eq!(resolve_with(&s, 0, ok), Resolution::Ignored);
-        assert_eq!(resolve_with(&s, 1, ok), Resolution::Ignored);
+        assert_eq!(resolve_with(&s, 0, None, ok), Resolution::Ignored);
+        assert_eq!(resolve_with(&s, 1, None, ok), Resolution::Ignored);
     }
 
     /// A failed clipboard write must not consume the preview: the panel still
@@ -419,5 +430,35 @@ mod tests {
         );
         assert_eq!(notified, 1);
         assert!(s.pending().is_none());
+    }
+
+    /// The user edits the text, then Copy fails. What comes back must be their
+    /// edit — the draft they replaced is not what they asked to keep.
+    #[test]
+    fn a_failed_command_restores_the_edited_text_not_the_original() {
+        let s = PreviewSession::default();
+        let p = s.open(payload()).expect("open");
+
+        let resolution = resolve_with(&s, p.token, Some("edited by hand".into()), fail);
+
+        assert_eq!(resolution, Resolution::Restored);
+        let pending = s.pending().expect("still pending");
+        assert_eq!(pending.final_text, "edited by hand");
+        assert_eq!(pending.token, p.token);
+    }
+
+    /// The action sees the edited text too, so Copy writes what is on screen.
+    #[test]
+    fn the_action_receives_the_edited_text() {
+        let s = PreviewSession::default();
+        let p = s.open(payload()).expect("open");
+        let mut seen = String::new();
+
+        resolve_with(&s, p.token, Some("edited by hand".into()), |payload| {
+            seen = payload.final_text.clone();
+            Ok(())
+        });
+
+        assert_eq!(seen, "edited by hand");
     }
 }

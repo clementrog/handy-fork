@@ -1,6 +1,6 @@
 use crate::actions::ACTION_MAP;
 use crate::managers::audio::AudioRecordingManager;
-use crate::settings::ShortcutActivation;
+use crate::settings::{PostProcessOverride, PostProcessOverrides, ShortcutActivation};
 use log::{debug, error, warn};
 use std::sync::mpsc::{self, Sender};
 use std::sync::Arc;
@@ -41,6 +41,10 @@ struct PendingRelease {
 struct PendingPress {
     binding_id: String,
     hotkey_string: String,
+    /// Runtime post-process routing from the CLI invocation that pressed this.
+    /// It travels with the press, so a press that is forgotten or ignored takes
+    /// its routing with it and a deferred press keeps it until it starts.
+    route: Option<PostProcessOverride>,
     /// The real key-down time, so a hold that straddles the drain is still
     /// measured from when the user pressed, not from when recording began.
     pressed_at: Instant,
@@ -139,6 +143,10 @@ struct InputEvent {
     /// They fire on every edge by design and must never be debounced —
     /// dropping one desyncs toggle parity and wedges recording on.
     external: bool,
+    /// Runtime-only post-process routing (`--prompt-id` / `--model`) supplied
+    /// by the invocation that produced this edge. Bound to the recording this
+    /// input starts — and dropped with the input if it never starts one.
+    route: Option<PostProcessOverride>,
 }
 
 impl InputEvent {
@@ -160,6 +168,9 @@ enum Effect {
     Start {
         binding_id: String,
         hotkey_string: String,
+        /// Routing to bind to the recording this start begins, if the input
+        /// that produced it carried any.
+        route: Option<PostProcessOverride>,
     },
     Stop {
         binding_id: String,
@@ -328,6 +339,7 @@ impl CoordinatorState {
                         binding_id: input.binding_id,
                         hotkey_string: input.hotkey_string,
                         pressed_at: now,
+                        route: input.route,
                     });
                 }
                 BusyAction::Forget => {
@@ -351,6 +363,7 @@ impl CoordinatorState {
                         input.hotkey_string,
                         now,
                         locked,
+                        input.route,
                     ));
                 }
                 Stage::Recording(id) if id == &input.binding_id => {
@@ -485,6 +498,7 @@ impl CoordinatorState {
             pending.hotkey_string,
             pending.pressed_at,
             pending.locked,
+            pending.route,
         ))
     }
 
@@ -506,12 +520,14 @@ impl CoordinatorState {
         hotkey_string: String,
         pressed_at: Instant,
         locked: bool,
+        route: Option<PostProcessOverride>,
     ) -> Effect {
         self.stage = Stage::Recording(binding_id.clone());
         self.hold = Some(Hold { pressed_at, locked });
         Effect::Start {
             binding_id,
             hotkey_string,
+            route,
         }
     }
 
@@ -601,50 +617,43 @@ impl TranscriptionCoordinator {
         mode: ShortcutActivation,
         hold_threshold: Duration,
     ) {
-        self.send(
-            binding_id,
-            hotkey_string,
+        self.send(InputEvent {
+            binding_id: binding_id.to_string(),
+            hotkey_string: hotkey_string.to_string(),
             is_pressed,
             mode,
             hold_threshold,
-            false,
-        );
+            external: false,
+            route: None,
+        });
     }
 
     /// Send an external trigger (SIGUSR2, CLI flag). Always a toggle press,
     /// always exempt from debounce — see [`InputEvent::external`].
-    pub fn send_external_input(&self, binding_id: &str, source: &str) {
-        self.send(
-            binding_id,
-            source,
-            true,
-            ShortcutActivation::Toggle,
-            Duration::ZERO,
-            true,
-        );
-    }
-
-    fn send(
+    ///
+    /// `route` is the invocation's runtime post-process routing. It is bound to
+    /// whichever recording this press starts — immediately, or after the
+    /// current pipeline drains — and is discarded if the press never starts
+    /// one, so it can never land on somebody else's dictation.
+    pub fn send_external_input(
         &self,
         binding_id: &str,
-        hotkey_string: &str,
-        is_pressed: bool,
-        mode: ShortcutActivation,
-        hold_threshold: Duration,
-        external: bool,
+        source: &str,
+        route: Option<PostProcessOverride>,
     ) {
-        if self
-            .tx
-            .send(Command::Input(InputEvent {
-                binding_id: binding_id.to_string(),
-                hotkey_string: hotkey_string.to_string(),
-                is_pressed,
-                mode,
-                hold_threshold,
-                external,
-            }))
-            .is_err()
-        {
+        self.send(InputEvent {
+            binding_id: binding_id.to_string(),
+            hotkey_string: source.to_string(),
+            is_pressed: true,
+            mode: ShortcutActivation::Toggle,
+            hold_threshold: Duration::ZERO,
+            external: true,
+            route,
+        });
+    }
+
+    fn send(&self, input: InputEvent) {
+        if self.tx.send(Command::Input(input)).is_err() {
             warn!("Transcription coordinator channel closed");
         }
     }
@@ -673,8 +682,9 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
         Effect::Start {
             binding_id,
             hotkey_string,
+            route,
         } => {
-            let started = start(app, &binding_id, &hotkey_string);
+            let started = start(app, &binding_id, &hotkey_string, route);
             state.on_start_result(&binding_id, started);
         }
         Effect::Stop {
@@ -686,16 +696,33 @@ fn run_effect(app: &AppHandle, state: &mut CoordinatorState, effect: Effect) {
 
 /// Execute a start effect; returns whether recording actually began, so the
 /// state machine can roll back its optimistic transition on failure.
-fn start(app: &AppHandle, binding_id: &str, hotkey_string: &str) -> bool {
+fn start(
+    app: &AppHandle,
+    binding_id: &str,
+    hotkey_string: &str,
+    route: Option<PostProcessOverride>,
+) -> bool {
     let Some(action) = ACTION_MAP.get(binding_id) else {
         warn!("No action in ACTION_MAP for '{binding_id}'");
         return false;
     };
+    // Bind this input's routing to the recording about to begin, replacing any
+    // binding left by an earlier one. Every start rebinds (usually to `None`),
+    // so routing can never outlive the recording it was issued for.
+    let overrides = app.try_state::<PostProcessOverrides>();
+    if let Some(overrides) = &overrides {
+        overrides.bind(route);
+    }
     action.start(app, binding_id, hotkey_string);
     let recording = app
         .try_state::<Arc<AudioRecordingManager>>()
         .is_some_and(|a| a.is_recording());
     if !recording {
+        // Nothing will consume the binding; drop it rather than leave it for
+        // an unrelated later dictation.
+        if let Some(overrides) = &overrides {
+            overrides.clear();
+        }
         debug!("Start for '{binding_id}' did not begin recording; staying idle");
     }
     recording
@@ -896,7 +923,107 @@ mod tests {
             mode: ShortcutActivation::PushToTalk,
             hold_threshold: Duration::ZERO,
             external: false,
+            route: None,
         }
+    }
+
+    const POST_PROCESS_BINDING: &str = "transcribe_with_post_process";
+
+    fn route() -> Option<PostProcessOverride> {
+        Some(PostProcessOverride {
+            prompt_id: Some("structured".into()),
+            model: None,
+        })
+    }
+
+    /// A `handy --prompt-id … --toggle-post-process` invocation.
+    fn routed_cli_press(binding_id: &str) -> InputEvent {
+        InputEvent {
+            binding_id: binding_id.to_string(),
+            hotkey_string: "CLI".to_string(),
+            is_pressed: true,
+            mode: ShortcutActivation::Toggle,
+            hold_threshold: Duration::ZERO,
+            external: true,
+            route: route(),
+        }
+    }
+
+    fn started_route(effect: Option<Effect>) -> Option<PostProcessOverride> {
+        match effect {
+            Some(Effect::Start { route, .. }) => route,
+            other => panic!("expected a start effect, got {other:?}"),
+        }
+    }
+
+    /// The happy path: the routing reaches the recording this press starts.
+    #[test]
+    fn routed_cli_press_binds_its_routing_to_the_recording_it_starts() {
+        let mut state = CoordinatorState::new();
+        let effect = state.on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now());
+        assert_eq!(started_route(effect), route());
+    }
+
+    /// An earlier dictation is still post-processing. Its own job must finish
+    /// on the persisted settings — nothing binds routing to it — and the CLI's
+    /// routing has to survive the wait and land on the recording it asked for.
+    #[test]
+    fn routing_waits_for_an_earlier_job_instead_of_hijacking_it() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Processing;
+
+        assert!(
+            state
+                .on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now())
+                .is_none(),
+            "the press is remembered, not started, while the pipeline is busy"
+        );
+
+        // The in-flight job drains, and only now does the new recording start.
+        assert_eq!(started_route(state.on_processing_finished()), route());
+    }
+
+    /// A different binding is already recording, so the CLI press is ignored.
+    /// Its routing must be dropped with it, not left for a later dictation.
+    #[test]
+    fn routing_is_dropped_when_another_binding_is_recording() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Recording("transcribe".to_string());
+
+        assert!(state
+            .on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now())
+            .is_none());
+        assert!(state.pending_press.is_none(), "nothing is left holding it");
+    }
+
+    /// Two toggle presses inside one busy window net to no-op. The second
+    /// forgets the first, and the routing goes with it.
+    #[test]
+    fn routing_is_dropped_when_the_press_is_forgotten() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Processing;
+
+        state.on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now());
+        state.on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now());
+
+        assert!(state.pending_press.is_none());
+        assert!(
+            state.on_processing_finished().is_none(),
+            "a forgotten press must not start a recording later"
+        );
+    }
+
+    /// Cancelling abandons the remembered press, routing included.
+    #[test]
+    fn cancelling_drops_pending_routing() {
+        let mut state = CoordinatorState::new();
+        state.stage = Stage::Processing;
+        state.on_input(routed_cli_press(POST_PROCESS_BINDING), Instant::now());
+
+        state.on_cancel(false);
+
+        assert!(state.pending_press.is_none());
+        assert!(state.on_processing_finished().is_none());
     }
 
     /// Feeds an event sequence to a real [`CoordinatorState`] the way the
@@ -1034,6 +1161,7 @@ mod tests {
                     mode: ShortcutActivation::Toggle,
                     hold_threshold: Duration::ZERO,
                     external: true,
+                    route: None,
                 },
                 at,
             )
@@ -1096,6 +1224,7 @@ mod tests {
             mode: ShortcutActivation::Toggle,
             hold_threshold: Duration::ZERO,
             external,
+            route: None,
         }
     }
 
@@ -1221,6 +1350,7 @@ mod tests {
             mode,
             hold_threshold: HOLD_THRESHOLD,
             external: false,
+            route: None,
         }
     }
 

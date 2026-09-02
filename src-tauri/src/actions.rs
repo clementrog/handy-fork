@@ -157,13 +157,23 @@ enum LiveTextSource {
 /// the same advertised capability that picks the VAD policy — decided once
 /// before any audio flows.
 ///
+/// Only the Live overlay renders live text, so any other style has no producer
+/// at all: running the on-device recogniser to feed a card nobody is showing
+/// would spend battery for nothing.
+///
 /// Deliberately not a function of [`TranscriptionManager::is_streaming`]:
 /// `start_stream()` clears that flag and its worker only raises it after the
 /// model has loaded and the stream has actually begun. At recording-start time
 /// it therefore still reads `false` for a streaming model, and arbitrating on
 /// it starts draft subtitles as a second producer.
-fn live_text_source(streaming_planned: bool, subtitles_available: bool) -> LiveTextSource {
-    if streaming_planned {
+fn live_text_source(
+    style: OverlayStyle,
+    streaming_planned: bool,
+    subtitles_available: bool,
+) -> LiveTextSource {
+    if style != OverlayStyle::Live {
+        LiveTextSource::None
+    } else if streaming_planned {
         LiveTextSource::NativeStream
     } else if subtitles_available {
         LiveTextSource::DraftSubtitles
@@ -446,6 +456,20 @@ async fn maybe_convert_chinese_variant(
     }
 }
 
+/// Which pipeline is asking for post-processing. Only the live dictation may
+/// consume the routing bound to the recording in flight — a history retry runs
+/// on the persisted settings, so it can never steal another dictation's
+/// `--prompt-id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OverrideScope {
+    LiveDictation,
+    HistoryRetry,
+}
+
+fn consumes_bound_routing(scope: OverrideScope, post_process: bool) -> bool {
+    post_process && matches!(scope, OverrideScope::LiveDictation)
+}
+
 pub(crate) struct ProcessedTranscription {
     pub final_text: String,
     pub post_processed_text: Option<String>,
@@ -497,17 +521,18 @@ pub(crate) async fn process_transcription_output(
     app: &AppHandle,
     transcription: &str,
     post_process: bool,
+    scope: OverrideScope,
 ) -> ProcessedTranscription {
     let mut settings = get_settings(app);
-    // A CLI invocation may have parked runtime-only routing for this action.
-    // Applied to this local copy only — never written back to the store.
-    if post_process {
-        if let Some(override_) = app
+    // Runtime-only routing bound to this recording by the CLI invocation that
+    // started it. Applied to this local copy only — never written to the store.
+    if consumes_bound_routing(scope, post_process) {
+        if let Some(route) = app
             .try_state::<crate::settings::PostProcessOverrides>()
-            .and_then(|s| s.take())
+            .and_then(|s| s.take_bound())
         {
-            debug!("Applying runtime post-process override: {:?}", override_);
-            crate::settings::apply_post_process_override(&mut settings, &override_);
+            debug!("Applying routing bound to this recording: {:?}", route);
+            crate::settings::apply_post_process_override(&mut settings, &route);
         }
     }
     let mut final_text = transcription.to_string();
@@ -611,6 +636,7 @@ impl ShortcutAction for TranscribeAction {
         // Live draft subtitles (experimental, macOS) reuse the Live panel, so a
         // non-streaming model still gets one when subtitles are available.
         let live_text = live_text_source(
+            settings.overlay_style,
             model_supports_streaming,
             crate::live_transcription::is_enabled(app),
         );
@@ -875,7 +901,12 @@ impl ShortcutAction for TranscribeAction {
                                 }
                             }
                             let Some(processed) = complete_unless_cancelled(
-                                process_transcription_output(&ah, &transcription, post_process),
+                                process_transcription_output(
+                                    &ah,
+                                    &transcription,
+                                    post_process,
+                                    OverrideScope::LiveDictation,
+                                ),
                                 || rm.was_cancelled_since(cancel_generation),
                             )
                             .await
@@ -1087,8 +1118,9 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_unless_cancelled, is_blank_transcription, live_text_source, preview_prompt_name,
-        should_use_streaming_overlay, strip_think_block, AppSettings, LiveTextSource,
+        complete_unless_cancelled, consumes_bound_routing, is_blank_transcription,
+        live_text_source, preview_prompt_name, should_use_streaming_overlay, strip_think_block,
+        AppSettings, LiveTextSource, OverrideScope,
     };
     use crate::settings::OverlayStyle;
     use std::future;
@@ -1181,17 +1213,46 @@ mod tests {
     /// function of the planned capability, decided before any audio flows.
     #[test]
     fn streaming_model_never_also_starts_draft_subtitles() {
-        assert_eq!(live_text_source(true, true), LiveTextSource::NativeStream);
-        assert_eq!(live_text_source(true, false), LiveTextSource::NativeStream);
+        assert_eq!(
+            live_text_source(OverlayStyle::Live, true, true),
+            LiveTextSource::NativeStream
+        );
+        assert_eq!(
+            live_text_source(OverlayStyle::Live, true, false),
+            LiveTextSource::NativeStream
+        );
     }
 
     #[test]
     fn draft_subtitles_fill_in_only_when_the_model_cannot_stream() {
         assert_eq!(
-            live_text_source(false, true),
+            live_text_source(OverlayStyle::Live, false, true),
             LiveTextSource::DraftSubtitles
         );
-        assert_eq!(live_text_source(false, false), LiveTextSource::None);
+        assert_eq!(
+            live_text_source(OverlayStyle::Live, false, false),
+            LiveTextSource::None
+        );
+    }
+
+    /// Only the Live overlay shows live text. With any other style there is no
+    /// producer, so the on-device recogniser never runs for an invisible card.
+    #[test]
+    fn no_live_text_producer_unless_the_live_overlay_is_showing() {
+        for style in [OverlayStyle::Minimal, OverlayStyle::None] {
+            assert_eq!(live_text_source(style, false, true), LiveTextSource::None);
+            assert_eq!(live_text_source(style, true, true), LiveTextSource::None);
+        }
+    }
+
+    /// Re-running post-processing on a stored history entry must never consume
+    /// the routing bound to a dictation that is in flight.
+    #[test]
+    fn only_the_live_dictation_consumes_bound_routing() {
+        assert!(consumes_bound_routing(OverrideScope::LiveDictation, true));
+        assert!(!consumes_bound_routing(OverrideScope::HistoryRetry, true));
+        assert!(!consumes_bound_routing(OverrideScope::LiveDictation, false));
+        assert!(!consumes_bound_routing(OverrideScope::HistoryRetry, false));
     }
 
     fn settings_with_preview_prompt(preview: bool) -> AppSettings {

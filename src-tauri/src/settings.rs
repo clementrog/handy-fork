@@ -523,16 +523,22 @@ fn default_model() -> String {
 
 const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 3;
 
-/// Runtime-only post-process overrides carried by a CLI invocation
-/// (`--prompt-id`, `--model`).
+/// The routing bound to the recording currently in flight, if the invocation
+/// that started it carried any (`--prompt-id`, `--model`).
 ///
-/// CLI flags are runtime-only: they must never modify the persisted settings
-/// store (see AGENTS.md). One override is held at a time — the coordinator
-/// serialises recordings, so a second invocation simply supersedes a pending
-/// one — and it is consumed by the next post-processing action.
+/// This is deliberately *not* a mailbox that the next post-processing job
+/// picks up: the routing travels on the coordinator input event, and only the
+/// start effect for the recording it actually began binds it here (see
+/// `transcription_coordinator::start`). Every start rebinds — usually to
+/// `None` — so routing can never outlive the dictation it was issued for, and
+/// an earlier job still post-processing, another binding's recording, or a
+/// history retry can never consume it.
+///
+/// CLI flags stay runtime-only: nothing here is written to the settings store
+/// (see AGENTS.md).
 #[derive(Default)]
 pub struct PostProcessOverrides {
-    inner: std::sync::Mutex<Option<PostProcessOverride>>,
+    bound: std::sync::Mutex<Option<PostProcessOverride>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -548,21 +554,24 @@ impl PostProcessOverride {
 }
 
 impl PostProcessOverrides {
-    pub fn set(&self, override_: PostProcessOverride) {
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = Some(override_);
+    /// Bind routing to the recording that is starting now, replacing whatever
+    /// the previous one left behind. Called on every start, so passing `None`
+    /// is how an ordinary keyboard dictation clears stale routing.
+    pub fn bind(&self, route: Option<PostProcessOverride>) {
+        if let Ok(mut guard) = self.bound.lock() {
+            *guard = route.filter(|r| !r.is_empty());
         }
     }
 
-    /// Consume the pending override, if any.
-    pub fn take(&self) -> Option<PostProcessOverride> {
-        self.inner.lock().ok()?.take()
+    /// Consume the routing bound to the dictation being post-processed.
+    pub fn take_bound(&self) -> Option<PostProcessOverride> {
+        self.bound.lock().ok()?.take()
     }
 
-    /// Drop a pending override that will never be consumed (e.g. the action it
-    /// was issued for was cancelled), so it can't leak into a later action.
+    /// Drop routing that will never be consumed, e.g. the recording it was
+    /// bound to was cancelled or never began.
     pub fn clear(&self) {
-        let _ = self.take();
+        let _ = self.take_bound();
     }
 }
 
@@ -1809,35 +1818,46 @@ mod tests {
         );
     }
 
-    /// The override belongs to one action: the next one must not inherit it.
+    fn route() -> PostProcessOverride {
+        PostProcessOverride {
+            prompt_id: Some("b".into()),
+            model: None,
+        }
+    }
+
+    /// Routing belongs to one dictation: the next one must not inherit it.
     #[test]
-    fn pending_override_is_consumed_once() {
+    fn bound_routing_is_consumed_once() {
         let overrides = PostProcessOverrides::default();
-        assert_eq!(overrides.take(), None);
+        assert_eq!(overrides.take_bound(), None);
 
-        overrides.set(PostProcessOverride {
-            prompt_id: Some("b".into()),
-            model: None,
-        });
+        overrides.bind(Some(route()));
+        assert_eq!(overrides.take_bound(), Some(route()));
         assert_eq!(
-            overrides.take(),
-            Some(PostProcessOverride {
-                prompt_id: Some("b".into()),
-                model: None
-            })
-        );
-        assert_eq!(overrides.take(), None, "a second action gets no override");
-
-        overrides.set(PostProcessOverride {
-            prompt_id: Some("b".into()),
-            model: None,
-        });
-        overrides.clear();
-        assert_eq!(
-            overrides.take(),
+            overrides.take_bound(),
             None,
-            "a cancelled action drops its override"
+            "a second post-process job gets no routing"
         );
+    }
+
+    /// Every recording rebinds, so an ordinary keyboard dictation starting
+    /// after a CLI one cannot inherit its routing.
+    #[test]
+    fn a_later_recording_rebinds_and_clears_stale_routing() {
+        let overrides = PostProcessOverrides::default();
+        overrides.bind(Some(route()));
+
+        overrides.bind(None);
+
+        assert_eq!(overrides.take_bound(), None);
+    }
+
+    #[test]
+    fn cancelled_recording_drops_its_routing() {
+        let overrides = PostProcessOverrides::default();
+        overrides.bind(Some(route()));
+        overrides.clear();
+        assert_eq!(overrides.take_bound(), None);
     }
 
     #[test]
