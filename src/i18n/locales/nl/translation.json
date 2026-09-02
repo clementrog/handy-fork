@@ -184,7 +184,8 @@
         "errors": {
           "restore": "Herstellen van originele sneltoets mislukt",
           "set": "Instellen van sneltoets mislukt: {{error}}",
-          "reset": "Sneltoets terugzetten naar standaardwaarde mislukt"
+          "reset": "Sneltoets terugzetten naar standaardwaarde mislukt",
+          "stop": "Kan het opnemen van de sneltoets niet stoppen: {{error}}"
         }
       },
       "language": {

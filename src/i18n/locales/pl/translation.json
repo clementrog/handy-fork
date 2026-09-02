@@ -204,7 +204,8 @@
         "errors": {
           "restore": "Nie udało się przywrócić oryginalnego skrótu",
           "set": "Nie udało się ustawić skrótu: {{error}}",
-          "reset": "Nie udało się zresetować skrótu do wartości domyślnej"
+          "reset": "Nie udało się zresetować skrótu do wartości domyślnej",
+          "stop": "Nie udało się zatrzymać przechwytywania skrótu: {{error}}"
         }
       },
       "language": {

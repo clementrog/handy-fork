@@ -63,6 +63,11 @@ mod backend {
 
     pub fn init(app: &AppHandle) {
         let _ = APP.set(app.clone());
+        // Availability is resolved asynchronously on the Swift side (locale
+        // support, on-device assets). Ask once at startup so the answer is
+        // already cached by the first recording instead of costing it the
+        // fallback.
+        let _ = is_enabled(app);
     }
 
     /// Maps the app's transcription language setting to a locale string the
@@ -89,12 +94,16 @@ mod backend {
         unsafe { handy_live_stt_available(locale.as_ptr()) }
     }
 
-    /// Begin a draft-subtitle session. The caller decides whether subtitles own
-    /// the overlay's live text for this recording (see `actions::live_text_source`);
-    /// this must never be called for a recording that streams natively.
-    pub fn start_session(app: &AppHandle) {
+    /// Begin a draft-subtitle session, reporting whether it actually started.
+    ///
+    /// The caller decides whether subtitles own the overlay's live text for
+    /// this recording (see `actions::live_text_source`) and must not call this
+    /// for a recording that streams natively. A `false` return means the
+    /// caller has to fall back: showing the Live panel for a session that
+    /// never starts leaves an empty card up for the whole dictation.
+    pub fn start_session(app: &AppHandle) -> bool {
         if !is_enabled(app) {
-            return;
+            return false;
         }
         // Tear down any prior session first.
         if SESSION_ACTIVE.swap(true, Ordering::SeqCst) {
@@ -104,7 +113,7 @@ mod backend {
             Ok(c) => c,
             Err(_) => {
                 SESSION_ACTIVE.store(false, Ordering::SeqCst);
-                return;
+                return false;
             }
         };
         let started = unsafe { handy_live_stt_start(locale.as_ptr(), on_subtitle) };
@@ -114,6 +123,7 @@ mod backend {
         } else {
             debug!("Live subtitle session started");
         }
+        started
     }
 
     pub fn feed(samples: &[f32]) {
@@ -139,7 +149,9 @@ mod backend {
     pub fn is_enabled(_app: &AppHandle) -> bool {
         false
     }
-    pub fn start_session(_app: &AppHandle) {}
+    pub fn start_session(_app: &AppHandle) -> bool {
+        false
+    }
     pub fn feed(_samples: &[f32]) {}
     pub fn stop_session() {}
 }

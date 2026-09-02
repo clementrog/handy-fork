@@ -204,7 +204,8 @@
         "errors": {
           "restore": "Errore nel ripristino della scorciatoia originale",
           "set": "Errore nella configurazione della scorciatoia: {{error}}",
-          "reset": "Errore nella reinizializzazione della scorciatoia al valore originale"
+          "reset": "Errore nella reinizializzazione della scorciatoia al valore originale",
+          "stop": "Impossibile interrompere l'acquisizione della scorciatoia: {{error}}"
         }
       },
       "language": {

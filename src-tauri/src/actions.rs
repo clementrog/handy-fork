@@ -635,11 +635,22 @@ impl ShortcutAction for TranscribeAction {
         let overlay_started = Instant::now();
         // Live draft subtitles (experimental, macOS) reuse the Live panel, so a
         // non-streaming model still gets one when subtitles are available.
-        let live_text = live_text_source(
+        let mut live_text = live_text_source(
             settings.overlay_style,
             model_supports_streaming,
             crate::live_transcription::is_enabled(app),
         );
+        // Start the draft-subtitle session before committing to the Live panel.
+        // A session that cannot start must fall back to the compact pill rather
+        // than leave an empty Live card on screen for the whole dictation, and
+        // starting it ahead of capture gives the recogniser its setup time
+        // before the first words arrive.
+        if live_text == LiveTextSource::DraftSubtitles
+            && !crate::live_transcription::start_session(app)
+        {
+            debug!("Live draft subtitles unavailable for this recording; using the compact pill");
+            live_text = LiveTextSource::None;
+        }
         match settings.overlay_style {
             OverlayStyle::Live if live_text != LiveTextSource::None => {
                 utils::show_streaming_overlay(app)
@@ -666,12 +677,6 @@ impl ShortcutAction for TranscribeAction {
                     "Recording request accepted in {:?}; waiting for first microphone samples",
                     recording_start_time.elapsed()
                 );
-                // Started here, not in the audio manager, so the decision uses
-                // this recording's planned capability rather than a streaming
-                // flag that is still false at this point.
-                if live_text == LiveTextSource::DraftSubtitles {
-                    crate::live_transcription::start_session(app);
-                }
                 let generation = readiness.generation();
                 let app_clone = app.clone();
                 let rm_clone = Arc::clone(&rm);
@@ -729,6 +734,8 @@ impl ShortcutAction for TranscribeAction {
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
             tm.cancel_stream();
+            // No audio will ever reach the draft session started above.
+            crate::live_transcription::stop_session();
             utils::hide_recording_overlay(app);
             set_tray_state(app, TrayIconState::Idle);
             if let Some(err) = recording_error {

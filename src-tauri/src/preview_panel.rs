@@ -136,6 +136,14 @@ impl PreviewSession {
         }
     }
 
+    /// Claim whatever preview is pending, whichever token it carries. Used by
+    /// global cancellation, which resolves the preview on the user's behalf.
+    /// Atomic against [`PreviewSession::claim`], so a cancel racing the user's
+    /// own paste/copy/cancel resolves the preview exactly once between them.
+    fn claim_any(&self) -> Option<PreviewPayload> {
+        self.pending.lock().ok()?.take()
+    }
+
     /// The pending preview, if any (for the webview's ready handshake).
     pub fn pending(&self) -> Option<PreviewPayload> {
         self.pending.lock().ok()?.clone()
@@ -321,6 +329,25 @@ pub fn commit_preview(app_handle: &AppHandle) {
     }
 }
 
+/// Resolve a pending preview because the whole operation was cancelled.
+///
+/// Cancelling has to leave nothing behind: an unresolved preview would sit on
+/// screen holding text nobody can deliver, with the pipeline still marked busy
+/// waiting for it. The claim is atomic, so if the user's own paste/copy/cancel
+/// wins the race this does nothing and that command does the single release.
+/// Returns whether this call was the one that resolved it.
+pub fn cancel_pending(app_handle: &AppHandle) -> bool {
+    let Some(session) = app_handle.try_state::<PreviewSession>() else {
+        return false;
+    };
+    if session.claim_any().is_none() {
+        return false;
+    }
+    log::debug!("Cancelling a preview that was still pending");
+    commit_preview(app_handle);
+    true
+}
+
 /// Re-show a preview whose command failed, so the text stays recoverable.
 pub fn reopen_preview(app_handle: &AppHandle) {
     if let Some(window) = app_handle.get_webview_window("preview_panel") {
@@ -445,6 +472,54 @@ mod tests {
         let pending = s.pending().expect("still pending");
         assert_eq!(pending.final_text, "edited by hand");
         assert_eq!(pending.token, p.token);
+    }
+
+    /// Global cancellation and the user's own command race for one preview.
+    /// Whichever lands first resolves it; the loser must do nothing, so the
+    /// pipeline is released exactly once no matter the order.
+    #[test]
+    fn cancellation_racing_a_user_command_resolves_the_preview_once() {
+        // Cancel first: the user's later click finds nothing to resolve.
+        let s = PreviewSession::default();
+        let p = s.open(payload()).expect("open");
+        let mut notified = 0;
+
+        assert!(s.claim_any().is_some(), "cancel claims the pending preview");
+        notified += 1; // cancel commits, releasing the pipeline
+        assert_eq!(
+            commits(&s, p.token, ok, &mut notified),
+            Resolution::Ignored,
+            "the user's command must not release it a second time"
+        );
+        assert_eq!(notified, 1);
+
+        // User first: cancel then has nothing to claim.
+        let s = PreviewSession::default();
+        let p = s.open(payload()).expect("open");
+        let mut notified = 0;
+        assert_eq!(
+            commits(&s, p.token, ok, &mut notified),
+            Resolution::Committed
+        );
+        assert!(s.claim_any().is_none(), "cancel finds it already resolved");
+        assert_eq!(notified, 1);
+    }
+
+    /// A cancel that lands while a failed command has handed the preview back
+    /// still resolves it — the reopened preview must not survive cancellation.
+    #[test]
+    fn cancellation_claims_a_preview_restored_after_a_failure() {
+        let s = PreviewSession::default();
+        let p = s.open(payload()).expect("open");
+
+        assert_eq!(
+            resolve_with(&s, p.token, Some("edited".into()), fail),
+            Resolution::Restored
+        );
+
+        let claimed = s.claim_any().expect("cancel claims the restored preview");
+        assert_eq!(claimed.final_text, "edited");
+        assert!(s.pending().is_none());
     }
 
     /// The action sees the edited text too, so Copy writes what is on screen.

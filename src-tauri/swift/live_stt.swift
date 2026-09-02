@@ -33,9 +33,19 @@ private final class LiveSTTSession {
     private var resultsTask: Task<Void, Never>?
     private var setupTask: Task<Void, Never>?
     private var finished = false
+    // Guards `continuation` and `pendingSamples`: audio is fed from the capture
+    // thread while setup completes on a Task.
+    private let stateLock = NSLock()
+    // Audio captured before the analyzer was ready. Setup is asynchronous
+    // (locale resolution, asset checks, format negotiation), so dropping it
+    // would cost the user the first word of every dictation.
+    private var pendingSamples: [Float] = []
+    // ~5s at 16 kHz. Enough to cover setup; past that the oldest audio goes,
+    // since a draft that far behind is no longer useful.
+    private static let maxPendingSamples = 16_000 * 5
     // One-shot diagnostics so the log shows where the feed path stalls.
     private var loggedFirstFeed = false
-    private var loggedDropBeforeReady = false
+    private var loggedBufferedBeforeReady = false
 
     init?(locale: Locale, callback: @escaping SubtitleCallback) {
         guard
@@ -58,7 +68,7 @@ private final class LiveSTTSession {
     /// actually supports. Resolve the requested language to a supported locale:
     /// prefer an exact BCP-47 match, then any supported locale sharing the same
     /// language code (so "en" → "en-US", "fr" → "fr-FR").
-    private static func matchedLocale(for requested: Locale, in supported: [Locale]) -> Locale? {
+    fileprivate static func matchedLocale(for requested: Locale, in supported: [Locale]) -> Locale? {
         func find(_ identifier: String) -> Locale? {
             supported.first {
                 $0.identifier(.bcp47).caseInsensitiveCompare(identifier) == .orderedSame
@@ -123,7 +133,12 @@ private final class LiveSTTSession {
                 }
 
                 let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+                self.stateLock.lock()
                 self.continuation = continuation
+                self.stateLock.unlock()
+                // Hand over everything captured while this setup was running,
+                // oldest first, before any live frame.
+                self.flushPending()
 
                 // Consume results and forward them to the C callback.
                 self.resultsTask = Task { [weak self] in
@@ -152,24 +167,60 @@ private final class LiveSTTSession {
 
     func feed(_ samples: UnsafePointer<Float>, _ len: Int) {
         guard len > 0 else { return }
-        guard let continuation else {
-            if !loggedDropBeforeReady {
-                loggedDropBeforeReady = true
-                logLive("feed: dropping audio (analyzer not ready yet)")
+
+        stateLock.lock()
+        if continuation == nil {
+            pendingSamples.append(contentsOf: UnsafeBufferPointer(start: samples, count: len))
+            let overflow = pendingSamples.count - LiveSTTSession.maxPendingSamples
+            if overflow > 0 {
+                pendingSamples.removeFirst(overflow)
             }
+            if !loggedBufferedBeforeReady {
+                loggedBufferedBeforeReady = true
+                logLive("feed: buffering audio until the analyzer is ready")
+            }
+            stateLock.unlock()
             return
         }
+        stateLock.unlock()
+
         if !loggedFirstFeed {
             loggedFirstFeed = true
             logLive("feed: first audio chunk received (\(len) samples)")
         }
+        submit(Array(UnsafeBufferPointer(start: samples, count: len)))
+    }
 
+    /// Hand the audio buffered during setup to the analyzer, oldest first.
+    private func flushPending() {
+        stateLock.lock()
+        let pending = pendingSamples
+        pendingSamples = []
+        stateLock.unlock()
+
+        guard !pending.isEmpty else { return }
+        logLive("flushing \(pending.count) samples captured before the analyzer was ready")
+        submit(pending)
+    }
+
+    /// Convert one chunk to the analyzer's format and yield it.
+    private func submit(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        stateLock.lock()
+        let continuation = self.continuation
+        stateLock.unlock()
+        guard let continuation else { return }
+
+        let len = samples.count
         let frames = AVAudioFrameCount(len)
         guard let inBuf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frames),
             let channel = inBuf.floatChannelData
         else { return }
         inBuf.frameLength = frames
-        memcpy(channel[0], samples, len * MemoryLayout<Float>.size)
+        samples.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return }
+            memcpy(channel[0], base, len * MemoryLayout<Float>.size)
+        }
 
         let buffer: AVAudioPCMBuffer
         if let converter, let analyzerFormat {
@@ -203,8 +254,11 @@ private final class LiveSTTSession {
     func stop() {
         if finished { return }
         finished = true
+        stateLock.lock()
         continuation?.finish()
         continuation = nil
+        pendingSamples = []
+        stateLock.unlock()
         let analyzer = self.analyzer
         let resultsTask = self.resultsTask
         Task {
@@ -224,11 +278,77 @@ private func resolveLocale(_ locale: UnsafePointer<CChar>?) -> Locale {
     return Locale(identifier: identifier)
 }
 
+// Whether a locale can actually produce subtitles right now — it is supported
+// *and* its on-device assets are installed. Answering that needs async Speech
+// APIs, so it is probed in the background and cached: callers get a cheap
+// synchronous answer and simply fall back until the answer is yes. Reporting a
+// blind `true` (the previous behaviour) meant an unsupported locale or a
+// pending asset download left an empty Live panel up for the whole dictation.
+private let readinessLock = NSLock()
+private var readinessCache: [String: Bool] = [:]
+private var readinessProbes: Set<String> = []
+
+@available(macOS 26.0, *)
+private func probeReadiness(_ requested: Locale) {
+    let key = requested.identifier
+    readinessLock.lock()
+    let alreadyProbing = readinessProbes.contains(key)
+    if !alreadyProbing {
+        readinessProbes.insert(key)
+    }
+    readinessLock.unlock()
+    guard !alreadyProbing else { return }
+
+    Task {
+        var ready = false
+        do {
+            let supported = await SpeechTranscriber.supportedLocales
+            if let locale = LiveSTTSession.matchedLocale(for: requested, in: supported) {
+                let transcriber = SpeechTranscriber(
+                    locale: locale,
+                    transcriptionOptions: [],
+                    reportingOptions: [.volatileResults],
+                    attributeOptions: []
+                )
+                // Installing can take a while on a metered or slow link, which
+                // is exactly why this runs in the background: drafts stay
+                // unavailable until it lands, then switch on by themselves.
+                if let request = try await AssetInventory.assetInstallationRequest(
+                    supporting: [transcriber]
+                ) {
+                    logLive("installing on-device assets for \(locale.identifier(.bcp47))")
+                    try await request.downloadAndInstall()
+                }
+                ready = true
+                logLive("draft subtitles ready for \(locale.identifier(.bcp47))")
+            } else {
+                logLive(
+                    "no supported locale for \(requested.identifier); draft subtitles unavailable")
+            }
+        } catch {
+            logLive("readiness probe failed: \(error)")
+        }
+        readinessLock.lock()
+        readinessCache[key] = ready
+        readinessProbes.remove(key)
+        readinessLock.unlock()
+    }
+}
+
 @_cdecl("handy_live_stt_available")
 public func handy_live_stt_available(_ locale: UnsafePointer<CChar>?) -> Bool {
-    if #available(macOS 26.0, *) {
-        return true
-    }
+    guard #available(macOS 26.0, *) else { return false }
+
+    let requested = resolveLocale(locale)
+    readinessLock.lock()
+    let cached = readinessCache[requested.identifier]
+    readinessLock.unlock()
+
+    if cached == true { return true }
+    // Unknown, or known-unready: (re)probe, since assets may have landed since
+    // the last answer, and report unavailable for now so the caller falls back
+    // instead of opening a Live panel that would stay blank.
+    probeReadiness(requested)
     return false
 }
 

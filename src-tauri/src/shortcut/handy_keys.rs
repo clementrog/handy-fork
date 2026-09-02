@@ -155,6 +155,10 @@ pub struct HandyKeysState {
     /// without touching the listener, so a thread left behind by a timed-out
     /// teardown can never consume events meant for a later session.
     recording_generation: Arc<AtomicU64>,
+    /// Latched when a capture loop could not be confirmed stopped. A thread we
+    /// never saw die may still hold an input listener, so no later capture may
+    /// start until the app is restarted.
+    capture_teardown_failed: Arc<AtomicBool>,
 }
 
 /// Key event sent to frontend during recording mode
@@ -190,6 +194,7 @@ impl HandyKeysState {
             recording_binding_id: Mutex::new(None),
             recording_running: Arc::new(AtomicBool::new(false)),
             recording_generation: Arc::new(AtomicU64::new(0)),
+            capture_teardown_failed: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -214,6 +219,7 @@ impl HandyKeysState {
             recording_binding_id: Mutex::new(None),
             recording_running: Arc::new(AtomicBool::new(false)),
             recording_generation: Arc::new(AtomicU64::new(0)),
+            capture_teardown_failed: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -672,21 +678,20 @@ impl HandyKeysState {
 
     /// Start recording mode for a specific binding
     pub fn start_recording(&self, app: &AppHandle, binding_id: String) -> Result<(), String> {
-        // Refuse unless the manager is healthy. After a Stopped/Unknown state
-        // (e.g. "hook state unknown, restart required") we must NOT spin up
-        // another global `KeyboardListener` — that would install a second input
-        // listener on top of a possibly still-live tap. Recording is only safe
-        // while the manager is confirmed Running.
-        if self.health() != HookHealth::Running {
-            return Err(
-                "handy-keys is not in a healthy state (restart Handy before recording a shortcut)"
-                    .into(),
-            );
+        if let Some(reason) = capture_start_blocked(
+            self.health(),
+            self.capture_teardown_failed.load(Ordering::SeqCst),
+            self.is_recording.load(Ordering::SeqCst),
+        ) {
+            return Err(reason.into());
         }
 
-        if self.is_recording.load(Ordering::SeqCst) {
-            return Err("Already recording".into());
-        }
+        // Retire the previous session BEFORE anything a leftover loop could
+        // read. Bumping the generation first means a thread still winding down
+        // sees a stale generation on its next tick and exits without ever
+        // reaching the listener published below — publishing first would leave
+        // a window in which it could consume this session's key events.
+        let generation = self.recording_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         // Create a new keyboard listener for recording
         let listener = KeyboardListener::new()
@@ -709,9 +714,6 @@ impl HandyKeysState {
 
         self.is_recording.store(true, Ordering::SeqCst);
         self.recording_running.store(true, Ordering::SeqCst);
-        // Claim this session's generation, retiring any loop still running from
-        // a previous one before it can read the listener installed above.
-        let generation = self.recording_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         // Start a thread to emit key events to the frontend
         let app_clone = app.clone();
@@ -747,6 +749,16 @@ impl HandyKeysState {
             };
 
             if let Some(key_event) = event {
+                // Re-check before emitting: a new session may have been claimed
+                // while this event was being read, and delivering it now would
+                // inject a stale key into that session's capture.
+                let retired = app
+                    .try_state::<HandyKeysState>()
+                    .is_none_or(|s| s.recording_generation.load(Ordering::SeqCst) != generation);
+                if retired {
+                    debug!("Dropping key event from retired recording loop {generation}");
+                    break;
+                }
                 // Convert to frontend-friendly format
                 let frontend_event = FrontendKeyEvent {
                     modifiers: modifiers_to_strings(key_event.modifiers),
@@ -804,6 +816,9 @@ impl HandyKeysState {
             .take();
         if let Some(handle) = handle {
             if !Self::join_with_timeout(handle) {
+                // Latch: the thread may still hold an input listener, so no
+                // later capture may start until the app restarts.
+                self.capture_teardown_failed.store(true, Ordering::SeqCst);
                 error!("handy-keys key-capture thread did not stop within 500ms");
                 return Err(Self::CAPTURE_TIMED_OUT_MSG.into());
             }
@@ -824,6 +839,31 @@ impl Drop for HandyKeysState {
             error!("handy-keys shutdown during drop: {}", e);
         }
     }
+}
+
+/// Why a shortcut capture may not start, if it may not.
+///
+/// Fail closed on both counts: a manager that is not confirmed `Running` may
+/// still have a live event tap, and a latched teardown failure means a capture
+/// thread we never saw die may still hold an input listener. Either way a new
+/// listener would be a second one, so the user is told to restart instead.
+fn capture_start_blocked(
+    health: HookHealth,
+    teardown_latched: bool,
+    already_recording: bool,
+) -> Option<&'static str> {
+    if health != HookHealth::Running {
+        return Some(
+            "handy-keys is not in a healthy state (restart Handy before recording a shortcut)",
+        );
+    }
+    if teardown_latched {
+        return Some(HandyKeysState::CAPTURE_TIMED_OUT_MSG);
+    }
+    if already_recording {
+        return Some("Already recording");
+    }
+    None
 }
 
 /// Convert handy-keys Modifiers to a list of strings
@@ -1089,4 +1129,45 @@ pub fn stop_handy_keys_recording(app: AppHandle) -> Result<(), String> {
     let result = state.stop_recording();
     super::resume_all_shortcuts(&app);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{capture_start_blocked, HandyKeysState, HookHealth};
+
+    #[test]
+    fn capture_starts_only_on_a_healthy_idle_hook() {
+        assert_eq!(
+            capture_start_blocked(HookHealth::Running, false, false),
+            None
+        );
+    }
+
+    /// A teardown we could not confirm may have left an input listener alive.
+    /// Starting another capture over it is exactly what must not happen, so the
+    /// latch holds until the app restarts.
+    #[test]
+    fn a_latched_teardown_failure_blocks_every_later_capture() {
+        assert_eq!(
+            capture_start_blocked(HookHealth::Running, true, false),
+            Some(HandyKeysState::CAPTURE_TIMED_OUT_MSG),
+            "the user must be told to restart, not silently handed a broken capture"
+        );
+    }
+
+    #[test]
+    fn an_unhealthy_hook_blocks_capture_before_anything_else() {
+        for latched in [false, true] {
+            assert!(capture_start_blocked(HookHealth::Stopped, latched, false).is_some());
+            assert!(capture_start_blocked(HookHealth::Unknown, latched, false).is_some());
+        }
+    }
+
+    #[test]
+    fn a_second_capture_is_refused_while_one_is_running() {
+        assert_eq!(
+            capture_start_blocked(HookHealth::Running, false, true),
+            Some("Already recording")
+        );
+    }
 }

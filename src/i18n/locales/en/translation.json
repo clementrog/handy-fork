@@ -184,7 +184,8 @@
         "errors": {
           "restore": "Failed to restore original shortcut",
           "set": "Failed to set shortcut: {{error}}",
-          "reset": "Failed to reset shortcut to original value"
+          "reset": "Failed to reset shortcut to original value",
+          "stop": "Couldn't stop shortcut capture: {{error}}"
         }
       },
       "language": {

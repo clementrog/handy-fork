@@ -204,7 +204,8 @@
         "errors": {
           "restore": "Orijinal kısayol geri yüklenemedi",
           "set": "Kısayol ayarlanamadı: {{error}}",
-          "reset": "Kısayol orijinal değerine sıfırlanamadı"
+          "reset": "Kısayol orijinal değerine sıfırlanamadı",
+          "stop": "Kısayol kaydı durdurulamadı: {{error}}"
         }
       },
       "language": {

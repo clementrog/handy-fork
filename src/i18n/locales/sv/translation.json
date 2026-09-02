@@ -184,7 +184,8 @@
         "errors": {
           "restore": "Misslyckades med att återställa ursprungligt kortkommando",
           "set": "Misslyckades med att ställa in kortkommando: {{error}}",
-          "reset": "Misslyckades med att återställa kortkommando till ursprungsvärdet"
+          "reset": "Misslyckades med att återställa kortkommando till ursprungsvärdet",
+          "stop": "Det gick inte att stoppa genvägsinspelningen: {{error}}"
         }
       },
       "language": {

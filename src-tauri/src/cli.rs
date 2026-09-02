@@ -24,9 +24,9 @@ pub struct CliArgs {
     #[arg(long)]
     pub cancel: bool,
 
-    /// Override the selected post-process prompt id before --toggle-post-process.
-    /// Persists the selection in settings (CLI flag is intentionally durable here so
-    /// concurrent shortcuts can each route to their own prompt deterministically).
+    /// Route this --toggle-post-process action to a specific prompt id.
+    /// Runtime-only: it applies to the dictation this invocation starts and
+    /// never changes the saved prompt selection.
     #[arg(long)]
     pub prompt_id: Option<String>,
 
@@ -41,9 +41,9 @@ pub struct CliArgs {
     pub transcribe_file: Option<PathBuf>,
 
     /// Model id to load for --transcribe-file (default: the selected model).
-    /// With --toggle-post-process, overrides the post-process model for the
-    /// active provider instead (persisted in settings, read from the raw args
-    /// in the single-instance handler).
+    /// With --toggle-post-process it instead selects the post-process model for
+    /// the active provider — runtime-only, applying to the dictation this
+    /// invocation starts without changing saved settings.
     #[arg(long)]
     pub model: Option<String>,
 

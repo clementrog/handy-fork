@@ -204,7 +204,8 @@
         "errors": {
           "restore": "Error al restaurar el atajo original",
           "set": "Error al configurar el atajo: {{error}}",
-          "reset": "Error al restablecer el atajo al valor original"
+          "reset": "Error al restablecer el atajo al valor original",
+          "stop": "No se pudo detener la captura del atajo: {{error}}"
         }
       },
       "language": {

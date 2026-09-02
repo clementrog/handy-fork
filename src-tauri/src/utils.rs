@@ -116,6 +116,13 @@ pub fn cancel_current_operation(app: &AppHandle) {
         coordinator.notify_cancel(recording_was_active);
     }
 
+    // A preview left open would hold the only copy of a transcription nobody
+    // can now deliver, while the pipeline stayed busy waiting for it. Resolving
+    // it releases the pipeline, so it must come after the cancel above: that
+    // cancel drops any press remembered for the drain, which would otherwise
+    // start a recording nothing is left to stop.
+    crate::preview_panel::cancel_pending(app);
+
     info!("Operation cancellation completed - returned to idle state");
 }
 

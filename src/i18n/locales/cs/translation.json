@@ -204,7 +204,8 @@
         "errors": {
           "restore": "Nepodařilo se obnovit původní zkratku",
           "set": "Nepodařilo se nastavit zkratku: {{error}}",
-          "reset": "Nepodařilo se vrátit zkratku na původní hodnotu"
+          "reset": "Nepodařilo se vrátit zkratku na původní hodnotu",
+          "stop": "Nepodařilo se zastavit snímání zkratky: {{error}}"
         }
       },
       "language": {

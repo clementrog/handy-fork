@@ -52,6 +52,35 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
 
   const bindings = getSetting("bindings") || {};
 
+  // Stop backend capture and surface a refusal.
+  //
+  // A tauri-specta command reports backend failures as `status: "error"` rather
+  // than by rejecting, so `.catch` alone silently treats them as success. The
+  // backend refuses to report a clean stop when a capture listener could not be
+  // confirmed gone, and shortcut capture stays blocked until the app restarts —
+  // the user has to be told that, not left with a UI that looks fine.
+  const stopCapture = useCallback(async (): Promise<boolean> => {
+    try {
+      const result = await commands.stopHandyKeysRecording();
+      if (result.status === "error") {
+        console.error("Failed to stop shortcut capture:", result.error);
+        toast.error(
+          t("settings.general.shortcut.errors.stop", {
+            error: String(result.error),
+          }),
+        );
+        return false;
+      }
+      return true;
+    } catch (error) {
+      console.error("Failed to stop shortcut capture:", error);
+      toast.error(
+        t("settings.general.shortcut.errors.stop", { error: String(error) }),
+      );
+      return false;
+    }
+  }, [t]);
+
   // Handle cancellation
   const cancelRecording = useCallback(async () => {
     if (!isRecording) return;
@@ -63,7 +92,7 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     }
 
     // Stop backend recording
-    await commands.stopHandyKeysRecording().catch(console.error);
+    await stopCapture();
 
     // Restore original binding
     if (originalBinding) {
@@ -81,7 +110,7 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     keyedShortcutRef.current = "";
     modifierOnlyShortcutRef.current = "";
     setOriginalBinding("");
-  }, [isRecording, originalBinding, shortcutId, updateBinding, t]);
+  }, [isRecording, originalBinding, shortcutId, updateBinding, stopCapture, t]);
 
   // Set up event listener for handy-keys events
   useEffect(() => {
@@ -118,7 +147,7 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
           unlistenRef.current();
           unlistenRef.current = null;
         }
-        await commands.stopHandyKeysRecording().catch(console.error);
+        await stopCapture();
         setIsRecording(false);
         setCurrentKeys("");
         currentKeysRef.current = "";
@@ -179,7 +208,7 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
         unlistenRef.current = null;
       }
       // Stop backend recording on unmount to prevent orphaned recording loops
-      commands.stopHandyKeysRecording().catch(console.error);
+      void stopCapture();
     };
   }, [
     isRecording,
@@ -187,6 +216,7 @@ export const HandyKeysShortcutInput: React.FC<HandyKeysShortcutInputProps> = ({
     originalBinding,
     updateBinding,
     cancelRecording,
+    stopCapture,
     t,
   ]);
 

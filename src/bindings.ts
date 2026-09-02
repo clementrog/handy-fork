@@ -533,12 +533,11 @@ async cancelOperation() : Promise<void> {
 /**
  * Insert the (possibly edited) text into the previously active app.
  * 
- * The preview is a focusable window, so we hide it first to return focus to
- * the prior app, then paste after a short delay.
- * 
- * Paste is timing- and OS-dependent, so on failure we never silently drop the
- * text: we copy it to the clipboard (so ⌘V recovers it) and emit `paste-error`
- * to surface a toast — mirroring the auto-paste path's error signalling.
+ * The preview is a focusable window, so resolving hides it first to return
+ * focus to the prior app, then we paste after a short delay. Paste is timing-
+ * and OS-dependent, so every failure path — the paste itself, or failing to
+ * even schedule it on the main thread — preserves the text via
+ * [`preserve_text`], mirroring the auto-paste path's error signalling.
  */
 async previewPaste(token: number, text: string) : Promise<Result<null, string>> {
     try {
@@ -551,6 +550,10 @@ async previewPaste(token: number, text: string) : Promise<Result<null, string>> 
 /**
  * Copy the (possibly edited) text to the clipboard and close the preview.
  * The most reliable action: the user pastes it wherever they want.
+ * 
+ * If the clipboard write fails the preview is reopened rather than closed —
+ * it is holding the only copy of the text, so closing it would destroy the
+ * result of the whole dictation.
  */
 async previewCopy(token: number, text: string) : Promise<Result<null, string>> {
     try {
@@ -1078,7 +1081,19 @@ export type KeyboardDiagnosticReport = { secure_input_enabled: boolean; culprit_
  * Counts only — key identity is deliberately never captured.
  */
 key_down: number; key_up: number; flags_changed: number; mouse: number; duration_ms: number }
-export type KeyboardImplementation = "tauri" | "handy_keys"
+export type KeyboardImplementation = 
+/**
+ * The safe default on every platform. Uses the OS hotkey registration API
+ * (e.g. Carbon RegisterEventHotKey on macOS) and does NOT route the whole
+ * input stream through this process.
+ */
+"tauri" | 
+/**
+ * Installs an active session-wide CGEventTap that can swallow events —
+ * powerful, but if this process stalls while the tap is live, ALL
+ * keyboard/click input freezes system-wide. Advanced, explicit opt-in.
+ */
+"handy_keys"
 export type LLMPrompt = { id: string; name: string; prompt: string; 
 /**
  * Open the editable preview window instead of auto-pasting the result.
@@ -1124,8 +1139,12 @@ export type OverlayStyle = "none" | "minimal" | "live"
 export type PaginatedHistory = { entries: HistoryEntry[]; has_more: boolean }
 export type PasteMethod = "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_shift_v" | "external_script"
 export type PermissionAccess = "allowed" | "denied" | "unknown"
-export type PreviewPayload = { token: number; finalText: string; rawTranscript: string; modeLabel: string }
 export type PostProcessProvider = { id: string; label: string; base_url: string; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean }
+/**
+ * What the preview webview shows. `token` identifies this particular preview
+ * and must be echoed back by the resolving command.
+ */
+export type PreviewPayload = { token: number; finalText: string; rawTranscript: string; modeLabel: string }
 export type RecordingRetentionPeriod = "never" | "preserve_limit" | "days_3" | "weeks_2" | "months_3"
 export type SecretMap = Partial<{ [key in string]: string }>
 export type SecureInputStatus = { 

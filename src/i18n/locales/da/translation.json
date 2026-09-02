@@ -184,7 +184,8 @@
         "errors": {
           "restore": "Kunne ikke gendanne den oprindelige genvej",
           "set": "Kunne ikke indstille genvej: {{error}}",
-          "reset": "Kunne ikke nulstille genvej til oprindelig indstilling"
+          "reset": "Kunne ikke nulstille genvej til oprindelig indstilling",
+          "stop": "Kunne ikke stoppe genvejsoptagelsen: {{error}}"
         }
       },
       "language": {

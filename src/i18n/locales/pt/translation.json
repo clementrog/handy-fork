@@ -184,7 +184,8 @@
         "errors": {
           "restore": "Falha ao restaurar atalho original",
           "set": "Falha ao definir atalho: {{error}}",
-          "reset": "Falha ao redefinir atalho para o valor original"
+          "reset": "Falha ao redefinir atalho para o valor original",
+          "stop": "Não foi possível parar a captura do atalho: {{error}}"
         }
       },
       "language": {
