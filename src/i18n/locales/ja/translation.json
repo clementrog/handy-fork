@@ -451,7 +451,8 @@
         "createPrompt": "プロンプトを作成",
         "cancel": "キャンセル",
         "selectToEdit": "上からプロンプトを選択して、詳細を表示・編集します。",
-        "createFirst": "上の「新しいプロンプトを作成」をクリックして、最初の後処理プロンプトを作成してください。"
+        "createFirst": "上の「新しいプロンプトを作成」をクリックして、最初の後処理プロンプトを作成してください。",
+        "previewBeforePaste": "貼り付け前にプレビューウィンドウで確認する"
       }
     },
     "history": {
@@ -691,13 +692,7 @@
   },
   "overlay": {
     "transcribing": "文字起こし中...",
-    "processing": "処理中...",
-    "rewriting": "Rewriting...",
-    "starting": "Starting mic",
-    "listening": "Listening",
-    "hearing": "Hearing you",
-    "silence": "Silence",
-    "noSignal": "No signal — check mic"
+    "processing": "処理中..."
   },
   "preview": {
     "title": "Review before inserting",

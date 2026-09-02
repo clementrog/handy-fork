@@ -451,7 +451,8 @@
         "createPrompt": "Prompt erstellen",
         "cancel": "Abbrechen",
         "selectToEdit": "Wähle oben einen Prompt aus, um dessen Details anzuzeigen und zu bearbeiten.",
-        "createFirst": "Klicke oben auf 'Neuen Prompt erstellen', um deinen ersten Nachbearbeitungs-Prompt zu erstellen."
+        "createFirst": "Klicke oben auf 'Neuen Prompt erstellen', um deinen ersten Nachbearbeitungs-Prompt zu erstellen.",
+        "previewBeforePaste": "Vor dem Einfügen in einem Vorschaufenster prüfen"
       }
     },
     "history": {
@@ -691,13 +692,7 @@
   },
   "overlay": {
     "transcribing": "Transkribiere...",
-    "processing": "Verarbeite...",
-    "rewriting": "Rewriting...",
-    "starting": "Starting mic",
-    "listening": "Listening",
-    "hearing": "Hearing you",
-    "silence": "Silence",
-    "noSignal": "No signal — check mic"
+    "processing": "Verarbeite..."
   },
   "preview": {
     "title": "Review before inserting",

@@ -280,9 +280,9 @@ async addPostProcessPrompt(name: string, prompt: string) : Promise<Result<LLMPro
     else return { status: "error", error: e  as any };
 }
 },
-async updatePostProcessPrompt(id: string, name: string, prompt: string) : Promise<Result<null, string>> {
+async updatePostProcessPrompt(id: string, name: string, prompt: string, previewBeforePaste: boolean) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("update_post_process_prompt", { id, name, prompt }) };
+    return { status: "ok", data: await TAURI_INVOKE("update_post_process_prompt", { id, name, prompt, previewBeforePaste }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -540,9 +540,9 @@ async cancelOperation() : Promise<void> {
  * text: we copy it to the clipboard (so ⌘V recovers it) and emit `paste-error`
  * to surface a toast — mirroring the auto-paste path's error signalling.
  */
-async previewPaste(text: string) : Promise<Result<null, string>> {
+async previewPaste(token: number, text: string) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("preview_paste", { text }) };
+    return { status: "ok", data: await TAURI_INVOKE("preview_paste", { token, text }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -552,9 +552,9 @@ async previewPaste(text: string) : Promise<Result<null, string>> {
  * Copy the (possibly edited) text to the clipboard and close the preview.
  * The most reliable action: the user pastes it wherever they want.
  */
-async previewCopy(text: string) : Promise<Result<null, string>> {
+async previewCopy(token: number, text: string) : Promise<Result<null, string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("preview_copy", { text }) };
+    return { status: "ok", data: await TAURI_INVOKE("preview_copy", { token, text }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -563,8 +563,16 @@ async previewCopy(text: string) : Promise<Result<null, string>> {
 /**
  * Close the preview without inserting anything.
  */
-async previewCancel() : Promise<void> {
-    await TAURI_INVOKE("preview_cancel");
+async previewCancel(token: number) : Promise<void> {
+    await TAURI_INVOKE("preview_cancel", { token });
+},
+/**
+ * Webview-ready handshake: the preview page calls this on mount to pick up a
+ * payload whose `show-preview` event may have fired before its listener
+ * existed (cold start, or a recreated window).
+ */
+async previewPending() : Promise<PreviewPayload | null> {
+    return await TAURI_INVOKE("preview_pending");
 },
 async isPortable() : Promise<boolean> {
     return await TAURI_INVOKE("is_portable");
@@ -1071,7 +1079,11 @@ export type KeyboardDiagnosticReport = { secure_input_enabled: boolean; culprit_
  */
 key_down: number; key_up: number; flags_changed: number; mouse: number; duration_ms: number }
 export type KeyboardImplementation = "tauri" | "handy_keys"
-export type LLMPrompt = { id: string; name: string; prompt: string }
+export type LLMPrompt = { id: string; name: string; prompt: string; 
+/**
+ * Open the editable preview window instead of auto-pasting the result.
+ */
+preview_before_paste?: boolean }
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
 export type ModelInfo = { id: string; name: string; description: string; filename: string; source: ModelSource; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; is_directory: boolean; engine_type: EngineType; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; supports_language_selection: boolean; is_custom: boolean; supports_streaming: boolean; supports_language_detection: boolean }
 export type ModelLoadStatus = { is_loaded: boolean; current_model: string | null }
@@ -1112,6 +1124,7 @@ export type OverlayStyle = "none" | "minimal" | "live"
 export type PaginatedHistory = { entries: HistoryEntry[]; has_more: boolean }
 export type PasteMethod = "ctrl_v" | "direct" | "none" | "shift_insert" | "ctrl_shift_v" | "external_script"
 export type PermissionAccess = "allowed" | "denied" | "unknown"
+export type PreviewPayload = { token: number; finalText: string; rawTranscript: string; modeLabel: string }
 export type PostProcessProvider = { id: string; label: string; base_url: string; allow_base_url_edit?: boolean; models_endpoint?: string | null; supports_structured_output?: boolean }
 export type RecordingRetentionPeriod = "never" | "preserve_limit" | "days_3" | "weeks_2" | "months_3"
 export type SecretMap = Partial<{ [key in string]: string }>

@@ -451,7 +451,8 @@
         "createPrompt": "Vytvořit prompt",
         "cancel": "Zrušit",
         "selectToEdit": "Vyberte výše prompt, abyste zobrazili a upravili jeho podrobnosti.",
-        "createFirst": "Klikněte nahoře na 'Vytvořit nový prompt' a vytvořte svůj první prompt pro následné zpracování."
+        "createFirst": "Klikněte nahoře na 'Vytvořit nový prompt' a vytvořte svůj první prompt pro následné zpracování.",
+        "previewBeforePaste": "Před vložením zkontrolovat v okně náhledu"
       }
     },
     "history": {
@@ -691,13 +692,7 @@
   },
   "overlay": {
     "transcribing": "Přepisuji...",
-    "processing": "Zpracovávám...",
-    "rewriting": "Rewriting...",
-    "starting": "Starting mic",
-    "listening": "Listening",
-    "hearing": "Hearing you",
-    "silence": "Silence",
-    "noSignal": "No signal — check mic"
+    "processing": "Zpracovávám..."
   },
   "preview": {
     "title": "Review before inserting",

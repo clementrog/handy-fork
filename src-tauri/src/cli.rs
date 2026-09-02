@@ -70,3 +70,52 @@ pub struct CliArgs {
     #[arg(long)]
     pub json: bool,
 }
+
+/// Value for `flag` in raw forwarded argv, accepting both `--flag value` and
+/// `--flag=value`. The single-instance handler sees the second instance's
+/// args verbatim (not a parsed `CliArgs`), so it needs its own lookup.
+pub fn cli_value(args: &[String], flag: &str) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().filter(|v| !v.starts_with("--")).cloned();
+        }
+        if let Some(v) = arg.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cli_value;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn cli_value_accepts_space_and_equals_forms() {
+        let a = args(&["--prompt-id", "x", "--toggle-post-process"]);
+        assert_eq!(cli_value(&a, "--prompt-id").as_deref(), Some("x"));
+        assert_eq!(
+            cli_value(&args(&["--prompt-id=x"]), "--prompt-id").as_deref(),
+            Some("x")
+        );
+        let a = args(&["--model=gpt-4o", "--prompt-id", "y"]);
+        assert_eq!(cli_value(&a, "--model").as_deref(), Some("gpt-4o"));
+        assert_eq!(cli_value(&a, "--prompt-id").as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn cli_value_ignores_missing_or_flag_shaped_values() {
+        let a = args(&["--prompt-id", "--toggle-post-process"]);
+        assert_eq!(cli_value(&a, "--prompt-id"), None);
+        assert_eq!(
+            cli_value(&args(&["--prompt-identity=x"]), "--prompt-id"),
+            None
+        );
+        assert_eq!(cli_value(&args(&[]), "--model"), None);
+    }
+}

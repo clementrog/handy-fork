@@ -28,7 +28,7 @@
 //! via Tauri's event system.
 
 use handy_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener};
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use serde::Serialize;
 use specta::Type;
 use std::collections::HashMap;
@@ -287,8 +287,16 @@ impl HandyKeysState {
     /// surface "restart required" rather than claim the switch was clean. The
     /// `StopTimedOut` state is latched so a later `restart` can't paper over it.
     pub fn shutdown(&self) -> Result<(), String> {
-        self.recording_running.store(false, Ordering::SeqCst);
-        self.is_recording.store(false, Ordering::SeqCst);
+        // Drop any in-flight UI key-capture listener first: it is a second
+        // input listener that must not outlive the manager being torn down.
+        // stop_recording clears the flags (so the capture loop exits) and
+        // drops the listener; a lock failure is logged, not fatal.
+        if let Err(e) = self.stop_recording() {
+            warn!(
+                "handy-keys: could not stop key capture during shutdown: {}",
+                e
+            );
+        }
 
         // Signal shutdown and take ownership of the running handle. We replace
         // the status with the *pessimistic* `StopTimedOut` placeholder up front:

@@ -451,7 +451,8 @@
         "createPrompt": "Създаване на подкана",
         "cancel": "Отказ",
         "selectToEdit": "Изберете подкана по-горе, за да видите и редактирате подробностите ѝ.",
-        "createFirst": "Натиснете „Нова подкана“ по-горе, за да създадете първата си подкана за постобработка."
+        "createFirst": "Натиснете „Нова подкана“ по-горе, за да създадете първата си подкана за постобработка.",
+        "previewBeforePaste": "Преглед в прозорец за преглед преди поставяне"
       }
     },
     "history": {
@@ -691,13 +692,7 @@
   },
   "overlay": {
     "transcribing": "Транскрибиране...",
-    "processing": "Обработка...",
-    "rewriting": "Rewriting...",
-    "starting": "Starting mic",
-    "listening": "Listening",
-    "hearing": "Hearing you",
-    "silence": "Silence",
-    "noSignal": "No signal — check mic"
+    "processing": "Обработка..."
   },
   "preview": {
     "title": "Review before inserting",

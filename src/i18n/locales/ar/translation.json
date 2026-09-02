@@ -428,7 +428,8 @@
         "createPrompt": "إنشاء مطالبة",
         "cancel": "إلغاء",
         "selectToEdit": ".اختر مطالبة أعلاه لعرض وتعديل تفاصيلها",
-        "createFirst": ".انقر على 'إنشاء مطالبة جديدة' أعلاه لإنشاء أول مطالبة معالجة لاحقة لك"
+        "createFirst": ".انقر على 'إنشاء مطالبة جديدة' أعلاه لإنشاء أول مطالبة معالجة لاحقة لك",
+        "previewBeforePaste": "راجع النص في نافذة معاينة قبل اللصق"
       }
     },
     "history": {
@@ -691,13 +692,7 @@
   },
   "overlay": {
     "transcribing": "...جاري التفريغ",
-    "processing": "...جاري المعالجة",
-    "rewriting": "Rewriting...",
-    "starting": "Starting mic",
-    "listening": "Listening",
-    "hearing": "Hearing you",
-    "silence": "Silence",
-    "noSignal": "No signal — check mic"
+    "processing": "...جاري المعالجة"
   },
   "preview": {
     "title": "Review before inserting",

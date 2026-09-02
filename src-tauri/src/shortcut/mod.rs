@@ -1293,6 +1293,7 @@ pub fn add_post_process_prompt(
         id: id.clone(),
         name,
         prompt,
+        preview_before_paste: false,
     };
 
     settings.post_process_prompts.push(new_prompt.clone());
@@ -1308,6 +1309,7 @@ pub fn update_post_process_prompt(
     id: String,
     name: String,
     prompt: String,
+    preview_before_paste: bool,
 ) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
 
@@ -1318,6 +1320,7 @@ pub fn update_post_process_prompt(
     {
         existing_prompt.name = name;
         existing_prompt.prompt = prompt;
+        existing_prompt.preview_before_paste = preview_before_paste;
         settings::write_settings(&app, settings);
         Ok(())
     } else {

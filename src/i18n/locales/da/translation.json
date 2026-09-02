@@ -451,7 +451,8 @@
         "createPrompt": "Opret prompt",
         "cancel": "Annuller",
         "selectToEdit": "Vælg en prompt ovenfor for at se og redigere dens detaljer.",
-        "createFirst": "Klik på 'Opret ny prompt' ovenfor for at oprette din første efterbehandlingsprompt."
+        "createFirst": "Klik på 'Opret ny prompt' ovenfor for at oprette din første efterbehandlingsprompt.",
+        "previewBeforePaste": "Gennemse i et forhåndsvisningsvindue før indsættelse"
       }
     },
     "history": {
@@ -695,6 +696,20 @@
   "overlay": {
     "transcribing": "Transskriberer...",
     "processing": "Behandler..."
+  },
+  "preview": {
+    "title": "Gennemse før indsættelse",
+    "finalLabel": "Endelig tekst",
+    "showRaw": "Vis rå transskription",
+    "hideRaw": "Skjul rå transskription",
+    "words": "{{count}} ord",
+    "lines": "{{count}} linjer",
+    "tokens": "~{{count}} tokens",
+    "paste": "Indsæt",
+    "copy": "Kopiér",
+    "copied": "Kopieret",
+    "cancel": "Annullér",
+    "hint": "Redigér frit · ⌘↵ for at indsætte · Esc for at annullere"
   },
   "secureInput": {
     "blockedWithCulprit_one": "{{name}} blokerer muligvis 1 genvej",

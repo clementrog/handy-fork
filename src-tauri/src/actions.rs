@@ -421,15 +421,21 @@ pub(crate) struct ProcessedTranscription {
     pub post_process_prompt: Option<String>,
 }
 
-/// Whether the result should open the editable preview window instead of being
-/// auto-pasted. Currently scoped to Mode 2 (the long/structured rewrite), where
-/// reviewing before insertion matters most.
-fn should_preview_before_paste(app: &AppHandle, post_process: bool) -> bool {
+/// If the result should open the editable preview window instead of being
+/// auto-pasted, returns the label to show there (the prompt's name). Driven by
+/// the prompt's explicit `preview_before_paste` setting, so any post-process
+/// prompt can opt in from the settings UI or via `--prompt-id` routing.
+fn preview_prompt_name(app: &AppHandle, post_process: bool) -> Option<String> {
     if !post_process {
-        return false;
+        return None;
     }
     let settings = get_settings(app);
-    settings.post_process_selected_prompt_id.as_deref() == Some("mode2_structured")
+    let id = settings.post_process_selected_prompt_id.as_deref()?;
+    settings
+        .post_process_prompts
+        .iter()
+        .find(|p| p.id == id && p.preview_before_paste)
+        .map(|p| p.name.clone())
 }
 
 /// Resolve the persisted language *intent* into the language the currently-loaded
@@ -853,7 +859,8 @@ impl ShortcutAction for TranscribeAction {
                             if processed.final_text.is_empty() {
                                 utils::hide_recording_overlay(&ah);
                                 set_tray_state(&ah, TrayIconState::Idle);
-                            } else if should_preview_before_paste(&ah, post_process) {
+                            } else if let Some(mode_label) = preview_prompt_name(&ah, post_process)
+                            {
                                 // Preview-first: hand the text to the editable
                                 // preview window instead of auto-pasting.
                                 utils::hide_recording_overlay(&ah);
@@ -863,7 +870,7 @@ impl ShortcutAction for TranscribeAction {
                                     &ah,
                                     processed.final_text,
                                     raw_transcript,
-                                    "Mode 2 · Structured output".to_string(),
+                                    mode_label,
                                 );
                                 if shown {
                                     // Keep the coordinator in `Processing` until

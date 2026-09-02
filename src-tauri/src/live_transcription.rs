@@ -17,7 +17,7 @@ mod backend {
     use std::ffi::{c_char, CStr, CString};
     use std::os::raw::c_float;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::OnceLock;
+    use std::sync::{Arc, OnceLock};
     use tauri::{AppHandle, Emitter, Manager};
 
     type SubtitleCallback = extern "C" fn(*const c_char, bool);
@@ -91,6 +91,17 @@ mod backend {
 
     pub fn start_session(app: &AppHandle) {
         if !is_enabled(app) {
+            return;
+        }
+        // A natively streaming model already owns the Live panel's text; a
+        // second producer would interleave with it. Subtitles exist for the
+        // models that can't stream.
+        if app
+            .try_state::<Arc<crate::managers::transcription::TranscriptionManager>>()
+            .map(|tm| tm.is_streaming())
+            .unwrap_or(false)
+        {
+            debug!("Live subtitles skipped: the selected model streams natively");
             return;
         }
         // Tear down any prior session first.

@@ -1,11 +1,20 @@
 //! Editable pre-paste preview window.
 //!
-//! For long/structured rewrites (Mode 2) the user wants to review and edit the
-//! text before it lands in another app (Claude Code, Slack, …) instead of it
-//! being auto-pasted blind. Unlike the recording overlay (a non-activating
-//! NSPanel), this is a normal focusable window so the textarea can be edited.
+//! For long/structured rewrites the user wants to review and edit the text
+//! before it lands in another app (Claude Code, Slack, …) instead of it being
+//! auto-pasted blind. Unlike the recording overlay (a non-activating NSPanel),
+//! this is a normal focusable window so the textarea can be edited.
+//!
+//! Lifecycle: [`show_preview`] opens exactly one pending [`PreviewSession`]
+//! and hands its token to the webview with the payload. Paste/copy/cancel must
+//! echo that token back to [`resolve_preview`], which releases the pipeline
+//! once — a double ⌘↵ or a click racing a key can't paste twice or emit two
+//! `ProcessingFinished` events. The webview pulls the pending payload on mount
+//! (`preview_pending`), so an emit that raced the page load is not lost.
 
 use serde::Serialize;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 // Window is transparent; the glass panel sits inside with a margin so its soft
@@ -75,12 +84,56 @@ fn activate_pid_main(app_handle: &AppHandle, pid: i32) {
     }
 }
 
-#[derive(Clone, Serialize)]
+/// What the preview webview shows. `token` identifies this particular preview
+/// and must be echoed back by the resolving command.
+#[derive(Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
-struct PreviewPayload {
-    final_text: String,
-    raw_transcript: String,
-    mode_label: String,
+pub struct PreviewPayload {
+    pub token: u32,
+    pub final_text: String,
+    pub raw_transcript: String,
+    pub mode_label: String,
+}
+
+/// The single preview that may be pending at a time (managed Tauri state).
+#[derive(Default)]
+pub struct PreviewSession {
+    pending: Mutex<Option<PreviewPayload>>,
+    next_token: AtomicU32,
+}
+
+impl PreviewSession {
+    /// Register `payload` as the pending preview, stamping a fresh token.
+    /// Any previously pending preview becomes stale.
+    fn open(&self, mut payload: PreviewPayload) -> Option<PreviewPayload> {
+        // Tokens start at 1 so the webview's initial 0 never matches.
+        payload.token = self
+            .next_token
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        *self.pending.lock().ok()? = Some(payload.clone());
+        Some(payload)
+    }
+
+    /// Take the pending preview if `token` matches it. False for a stale,
+    /// duplicate or unknown token — the caller must then do nothing.
+    fn resolve(&self, token: u32) -> bool {
+        let Ok(mut pending) = self.pending.lock() else {
+            return false;
+        };
+        match pending.as_ref() {
+            Some(p) if p.token == token => {
+                *pending = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The pending preview, if any (for the webview's ready handshake).
+    pub fn pending(&self) -> Option<PreviewPayload> {
+        self.pending.lock().ok()?.clone()
+    }
 }
 
 /// Create the preview window once at startup, hidden, so its `show-preview`
@@ -128,7 +181,8 @@ pub fn create_preview_panel(app_handle: &AppHandle) {
 
 /// Show the preview window and hand it the text to review.
 ///
-/// Returns `true` if the window was found/shown and the payload emitted. The
+/// Returns `true` if the preview is pending: the window was shown and the
+/// payload delivered (by event, or pulled by the webview once it mounts). The
 /// caller uses this to decide whether to keep the transcription coordinator
 /// busy (preview pending) or let it return to idle (preview unavailable).
 pub fn show_preview(
@@ -152,42 +206,61 @@ pub fn show_preview(
         }
     }
 
-    if let Some(window) = app_handle.get_webview_window("preview_panel") {
-        let payload = PreviewPayload {
-            final_text,
-            raw_transcript,
-            mode_label,
-        };
-        // Both delivering the payload (`emit`) and making the window visible
-        // (`show`) are required for the user to actually resolve the preview, so
-        // either failing returns `false` — the caller then keeps the text safe
-        // via the clipboard + paste-error fallback instead of wedging the
-        // coordinator on an invisible/empty preview. `set_focus` only affects
-        // ergonomics, so it stays non-fatal.
-        if let Err(e) = window.emit("show-preview", payload) {
-            log::error!("Failed to emit show-preview payload: {}", e);
-            return false;
-        }
-        if let Err(e) = window.show() {
-            log::error!("Failed to show preview window: {}", e);
-            return false;
-        }
-        if let Err(e) = window.set_focus() {
-            log::error!("Failed to focus preview window: {}", e);
-        }
-        true
-    } else {
+    let Some(session) = app_handle.try_state::<PreviewSession>() else {
+        log::error!("PreviewSession state missing; cannot show preview");
+        return false;
+    };
+    let Some(payload) = session.open(PreviewPayload {
+        token: 0,
+        final_text,
+        raw_transcript,
+        mode_label,
+    }) else {
+        log::error!("PreviewSession lock poisoned; cannot show preview");
+        return false;
+    };
+
+    let Some(window) = app_handle.get_webview_window("preview_panel") else {
         log::error!("Preview window unavailable; cannot show preview");
-        false
+        session.resolve(payload.token);
+        return false;
+    };
+    // The emit is best-effort: a webview that is still loading pulls the
+    // pending payload via `preview_pending` when it mounts. Failing to make the
+    // window visible is fatal — nobody could resolve an invisible preview — so
+    // that path releases the session and lets the caller fall back to the
+    // clipboard instead of wedging the coordinator.
+    if let Err(e) = window.emit("show-preview", payload.clone()) {
+        log::warn!(
+            "Failed to emit show-preview payload (webview will pull it): {}",
+            e
+        );
     }
+    if let Err(e) = window.show() {
+        log::error!("Failed to show preview window: {}", e);
+        session.resolve(payload.token);
+        return false;
+    }
+    if let Err(e) = window.set_focus() {
+        log::error!("Failed to focus preview window: {}", e);
+    }
+    true
 }
 
-/// Hide the preview window (used after paste/copy/cancel) and release the
-/// transcription pipeline back to idle. Resolving the preview is what ends the
-/// pipeline that [`show_preview`] kept busy, so this is where we notify the
-/// coordinator. The call is idempotent — if the pipeline was already idle,
-/// `ProcessingFinished` just re-asserts `Idle`.
-pub fn hide_preview(app_handle: &AppHandle) {
+/// Resolve the pending preview identified by `token`: hide the window, hand
+/// focus back to the app the user was dictating into, and release the
+/// transcription pipeline that [`show_preview`] kept busy. Exactly one call per
+/// preview succeeds; a stale or duplicate token returns `false` and does
+/// nothing, so callers must skip their side effects (paste, copy) in that case.
+pub fn resolve_preview(app_handle: &AppHandle, token: u32) -> bool {
+    let resolved = app_handle
+        .try_state::<PreviewSession>()
+        .map(|s| s.resolve(token))
+        .unwrap_or(false);
+    if !resolved {
+        log::debug!("Ignoring preview command with stale or duplicate token {token}");
+        return false;
+    }
     if let Some(window) = app_handle.get_webview_window("preview_panel") {
         let _ = window.hide();
     }
@@ -202,5 +275,47 @@ pub fn hide_preview(app_handle: &AppHandle) {
     }
     if let Some(c) = app_handle.try_state::<crate::TranscriptionCoordinator>() {
         c.notify_processing_finished();
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn payload() -> PreviewPayload {
+        PreviewPayload {
+            token: 0,
+            final_text: "final".into(),
+            raw_transcript: "raw".into(),
+            mode_label: "mode".into(),
+        }
+    }
+
+    #[test]
+    fn preview_resolves_exactly_once() {
+        let s = PreviewSession::default();
+        let p = s.open(payload()).expect("open");
+        assert_eq!(s.pending().map(|p| p.token), Some(p.token));
+        assert!(s.resolve(p.token));
+        assert!(!s.resolve(p.token), "a duplicate command must be ignored");
+        assert!(s.pending().is_none());
+    }
+
+    #[test]
+    fn stale_token_cannot_resolve_a_newer_preview() {
+        let s = PreviewSession::default();
+        let old = s.open(payload()).expect("open");
+        let new = s.open(payload()).expect("open");
+        assert_ne!(old.token, new.token);
+        assert!(!s.resolve(old.token));
+        assert!(s.resolve(new.token));
+    }
+
+    #[test]
+    fn unknown_token_never_resolves() {
+        let s = PreviewSession::default();
+        assert!(!s.resolve(0));
+        assert!(!s.resolve(1));
     }
 }

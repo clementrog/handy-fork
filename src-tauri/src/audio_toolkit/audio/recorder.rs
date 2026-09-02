@@ -666,6 +666,7 @@ mod tests {
                 cmd_rx,
                 None,
                 None,
+                None,
                 Arc::new(AtomicBool::new(false)),
                 Instant::now(),
             );

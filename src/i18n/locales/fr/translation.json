@@ -451,7 +451,8 @@
         "createPrompt": "Créer le prompt",
         "cancel": "Annuler",
         "selectToEdit": "Sélectionnez un prompt ci-dessus pour voir et modifier ses détails.",
-        "createFirst": "Cliquez sur 'Créer un nouveau prompt' ci-dessus pour créer votre premier prompt de post-traitement."
+        "createFirst": "Cliquez sur 'Créer un nouveau prompt' ci-dessus pour créer votre premier prompt de post-traitement.",
+        "previewBeforePaste": "Relire dans une fenêtre d'aperçu avant de coller"
       }
     },
     "history": {
@@ -691,13 +692,7 @@
   },
   "overlay": {
     "transcribing": "Transcription...",
-    "processing": "Traitement...",
-    "rewriting": "Réécriture...",
-    "starting": "Démarrage du micro",
-    "listening": "À l'écoute",
-    "hearing": "Je vous entends",
-    "silence": "Silence",
-    "noSignal": "Aucun signal — vérifiez le micro"
+    "processing": "Traitement..."
   },
   "preview": {
     "title": "Vérifier avant insertion",

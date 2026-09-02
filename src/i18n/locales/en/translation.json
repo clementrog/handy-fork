@@ -451,7 +451,8 @@
         "createPrompt": "Create Prompt",
         "cancel": "Cancel",
         "selectToEdit": "Select a prompt above to view and edit its details.",
-        "createFirst": "Click 'Create New Prompt' above to create your first post-processing prompt."
+        "createFirst": "Click 'Create New Prompt' above to create your first post-processing prompt.",
+        "previewBeforePaste": "Review in a preview window before pasting"
       }
     },
     "history": {
@@ -694,13 +695,7 @@
   },
   "overlay": {
     "transcribing": "Transcribing...",
-    "processing": "Processing...",
-    "rewriting": "Rewriting...",
-    "starting": "Starting mic",
-    "listening": "Listening",
-    "hearing": "Hearing you",
-    "silence": "Silence",
-    "noSignal": "No signal — check mic"
+    "processing": "Processing..."
   },
   "preview": {
     "title": "Review before inserting",

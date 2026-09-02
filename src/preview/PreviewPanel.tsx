@@ -7,6 +7,7 @@ import { getLanguageDirection } from "@/lib/utils/rtl";
 import "./PreviewPanel.css";
 
 interface PreviewPayload {
+  token: number;
   finalText: string;
   rawTranscript: string;
   modeLabel: string;
@@ -28,6 +29,7 @@ function countStats(text: string) {
 
 const PreviewPanel: React.FC = () => {
   const { t } = useTranslation();
+  const [token, setToken] = useState(0);
   const [text, setText] = useState("");
   const [rawTranscript, setRawTranscript] = useState("");
   const [modeLabel, setModeLabel] = useState("");
@@ -40,30 +42,39 @@ const PreviewPanel: React.FC = () => {
   const stats = useMemo(() => countStats(text), [text]);
 
   useEffect(() => {
+    const applyPayload = async (payload: PreviewPayload) => {
+      await syncLanguageFromSettings();
+      setToken(payload.token);
+      setText(payload.finalText);
+      setRawTranscript(payload.rawTranscript);
+      setModeLabel(payload.modeLabel);
+      setShowRaw(false);
+      setCopied(false);
+      // Replay the mount transition each time the panel is shown.
+      setMounted(false);
+      requestAnimationFrame(() => setMounted(true));
+      // Focus the editor so edits/⌘↵ work immediately.
+      requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      });
+    };
+
     const setup = async () => {
-      const unlisten = await listen<PreviewPayload>(
-        "show-preview",
-        async (event) => {
-          await syncLanguageFromSettings();
-          const payload = event.payload;
-          setText(payload.finalText);
-          setRawTranscript(payload.rawTranscript);
-          setModeLabel(payload.modeLabel);
-          setShowRaw(false);
-          setCopied(false);
-          // Replay the mount transition each time the panel is shown.
-          setMounted(false);
-          requestAnimationFrame(() => setMounted(true));
-          // Focus the editor so edits/⌘↵ work immediately.
-          requestAnimationFrame(() => {
-            const el = textareaRef.current;
-            if (el) {
-              el.focus();
-              el.setSelectionRange(el.value.length, el.value.length);
-            }
-          });
-        },
+      const unlisten = await listen<PreviewPayload>("show-preview", (event) =>
+        applyPayload(event.payload),
       );
+      // Ready handshake: a payload emitted before this listener existed (cold
+      // start, recreated window) is still pending on the backend — pull it.
+      try {
+        const pending = await invoke<PreviewPayload | null>("preview_pending");
+        if (pending) await applyPayload(pending);
+      } catch {
+        // Nothing pending or backend unavailable; the event path still works.
+      }
       return unlisten;
     };
 
@@ -74,16 +85,16 @@ const PreviewPanel: React.FC = () => {
   }, []);
 
   const handlePaste = () => {
-    invoke("preview_paste", { text });
+    invoke("preview_paste", { token, text });
   };
 
   const handleCopy = async () => {
-    await invoke("preview_copy", { text });
+    await invoke("preview_copy", { token, text });
     setCopied(true);
   };
 
   const handleCancel = () => {
-    invoke("preview_cancel");
+    invoke("preview_cancel", { token });
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {

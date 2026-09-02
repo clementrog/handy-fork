@@ -721,6 +721,7 @@ pub fn run(cli_args: CliArgs) {
             commands::preview::preview_paste,
             commands::preview::preview_copy,
             commands::preview::preview_cancel,
+            commands::preview::preview_pending,
             commands::is_portable,
             commands::is_update_checks_locked,
             commands::get_app_dir_path,
@@ -861,10 +862,7 @@ pub fn run(cli_args: CliArgs) {
             log::info!("single_instance handler fired with args: {:?}", args);
             // Extract optional --prompt-id and --model overrides; apply atomically
             // before forwarding the toggle so the running pipeline picks them up.
-            let extract = |flag: &str| -> Option<String> {
-                args.windows(2)
-                    .find_map(|pair| (pair[0] == flag).then(|| pair[1].clone()))
-            };
+            let extract = |flag: &str| crate::cli::cli_value(&args, flag);
             let prompt_id = extract("--prompt-id");
             let model = extract("--model");
             log::info!(
@@ -1027,6 +1025,7 @@ pub fn run(cli_args: CliArgs) {
             let app_handle = app.handle().clone();
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
             app.manage(preview_focus::PreviewFocus::default());
+            app.manage(preview_panel::PreviewSession::default());
 
             // Give the live-subtitle bridge an app handle for emitting events.
             live_transcription::init(&app_handle);
