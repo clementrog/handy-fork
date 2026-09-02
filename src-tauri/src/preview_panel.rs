@@ -7,9 +7,10 @@
 //!
 //! Lifecycle: [`show_preview`] opens exactly one pending [`PreviewSession`]
 //! and hands its token to the webview with the payload. Paste/copy/cancel must
-//! echo that token back to [`resolve_preview`], which releases the pipeline
+//! echo that token back through [`resolve_with`], which releases the pipeline
 //! once — a double ⌘↵ or a click racing a key can't paste twice or emit two
-//! `ProcessingFinished` events. The webview pulls the pending payload on mount
+//! `ProcessingFinished` events, and a command that fails hands the preview back
+//! rather than destroying the only copy of the text. The webview pulls the pending payload on mount
 //! (`preview_pending`), so an emit that raced the page load is not lost.
 
 use serde::Serialize;
@@ -115,18 +116,23 @@ impl PreviewSession {
         Some(payload)
     }
 
-    /// Take the pending preview if `token` matches it. False for a stale,
-    /// duplicate or unknown token — the caller must then do nothing.
-    fn resolve(&self, token: u32) -> bool {
-        let Ok(mut pending) = self.pending.lock() else {
-            return false;
-        };
+    /// Take the pending preview if `token` matches it. `None` for a stale,
+    /// duplicate or unknown token — the caller must then do nothing. Claiming
+    /// is atomic, so of two racing commands exactly one gets the payload.
+    fn claim(&self, token: u32) -> Option<PreviewPayload> {
+        let mut pending = self.pending.lock().ok()?;
         match pending.as_ref() {
-            Some(p) if p.token == token => {
-                *pending = None;
-                true
-            }
-            _ => false,
+            Some(p) if p.token == token => pending.take(),
+            _ => None,
+        }
+    }
+
+    /// Put a claimed payload back, keeping its token valid: used when the
+    /// command that claimed it could not complete (e.g. the clipboard write
+    /// failed), so the user keeps a live preview holding the only copy.
+    fn restore(&self, payload: PreviewPayload) {
+        if let Ok(mut pending) = self.pending.lock() {
+            *pending = Some(payload);
         }
     }
 
@@ -222,7 +228,7 @@ pub fn show_preview(
 
     let Some(window) = app_handle.get_webview_window("preview_panel") else {
         log::error!("Preview window unavailable; cannot show preview");
-        session.resolve(payload.token);
+        session.claim(payload.token);
         return false;
     };
     // The emit is best-effort: a webview that is still loading pulls the
@@ -238,7 +244,7 @@ pub fn show_preview(
     }
     if let Err(e) = window.show() {
         log::error!("Failed to show preview window: {}", e);
-        session.resolve(payload.token);
+        session.claim(payload.token);
         return false;
     }
     if let Err(e) = window.set_focus() {
@@ -247,20 +253,46 @@ pub fn show_preview(
     true
 }
 
-/// Resolve the pending preview identified by `token`: hide the window, hand
-/// focus back to the app the user was dictating into, and release the
-/// transcription pipeline that [`show_preview`] kept busy. Exactly one call per
-/// preview succeeds; a stale or duplicate token returns `false` and does
-/// nothing, so callers must skip their side effects (paste, copy) in that case.
-pub fn resolve_preview(app_handle: &AppHandle, token: u32) -> bool {
-    let resolved = app_handle
-        .try_state::<PreviewSession>()
-        .map(|s| s.resolve(token))
-        .unwrap_or(false);
-    if !resolved {
+/// What a token-guarded preview command did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    /// Stale, duplicate or unknown token: nothing happened.
+    Ignored,
+    /// The action succeeded and the preview is finished.
+    Committed,
+    /// The action failed; the preview is pending again under the same token.
+    Restored,
+}
+
+/// Claim `token`, run `act`, and either commit the preview or hand it back.
+///
+/// This is the whole one-shot contract in one place: the claim is atomic, so
+/// only the first of two racing commands runs `act` at all, and a failing `act`
+/// leaves the preview pending instead of destroying the only copy of the text.
+/// Only [`Resolution::Committed`] releases the pipeline, so the coordinator is
+/// notified exactly once per preview.
+pub(crate) fn resolve_with<F>(session: &PreviewSession, token: u32, act: F) -> Resolution
+where
+    F: FnOnce(&PreviewPayload) -> Result<(), String>,
+{
+    let Some(payload) = session.claim(token) else {
         log::debug!("Ignoring preview command with stale or duplicate token {token}");
-        return false;
+        return Resolution::Ignored;
+    };
+    match act(&payload) {
+        Ok(()) => Resolution::Committed,
+        Err(e) => {
+            log::error!("Preview command failed, keeping the preview open: {}", e);
+            session.restore(payload);
+            Resolution::Restored
+        }
     }
+}
+
+/// Finish a committed preview: hide the window, hand focus back to the app the
+/// user was dictating into, and release the transcription pipeline that
+/// [`show_preview`] kept busy.
+pub fn commit_preview(app_handle: &AppHandle) {
     if let Some(window) = app_handle.get_webview_window("preview_panel") {
         let _ = window.hide();
     }
@@ -276,7 +308,14 @@ pub fn resolve_preview(app_handle: &AppHandle, token: u32) -> bool {
     if let Some(c) = app_handle.try_state::<crate::TranscriptionCoordinator>() {
         c.notify_processing_finished();
     }
-    true
+}
+
+/// Re-show a preview whose command failed, so the text stays recoverable.
+pub fn reopen_preview(app_handle: &AppHandle) {
+    if let Some(window) = app_handle.get_webview_window("preview_panel") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 }
 
 #[cfg(test)]
@@ -292,13 +331,46 @@ mod tests {
         }
     }
 
+    /// Stands in for the app-side effect of a commit. Only `Committed`
+    /// resolutions run it, so its count is the number of times the
+    /// transcription coordinator would be told the pipeline finished.
+    fn commits(
+        session: &PreviewSession,
+        token: u32,
+        act: impl FnOnce(&PreviewPayload) -> Result<(), String>,
+        count: &mut u32,
+    ) -> Resolution {
+        let r = resolve_with(session, token, act);
+        if r == Resolution::Committed {
+            *count += 1;
+        }
+        r
+    }
+
+    fn ok(_: &PreviewPayload) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn fail(_: &PreviewPayload) -> Result<(), String> {
+        Err("clipboard unavailable".into())
+    }
+
     #[test]
     fn preview_resolves_exactly_once() {
         let s = PreviewSession::default();
         let p = s.open(payload()).expect("open");
         assert_eq!(s.pending().map(|p| p.token), Some(p.token));
-        assert!(s.resolve(p.token));
-        assert!(!s.resolve(p.token), "a duplicate command must be ignored");
+        let mut notified = 0;
+        assert_eq!(
+            commits(&s, p.token, ok, &mut notified),
+            Resolution::Committed
+        );
+        assert_eq!(
+            commits(&s, p.token, ok, &mut notified),
+            Resolution::Ignored,
+            "a duplicate command must be ignored"
+        );
+        assert_eq!(notified, 1, "the coordinator is notified exactly once");
         assert!(s.pending().is_none());
     }
 
@@ -308,14 +380,44 @@ mod tests {
         let old = s.open(payload()).expect("open");
         let new = s.open(payload()).expect("open");
         assert_ne!(old.token, new.token);
-        assert!(!s.resolve(old.token));
-        assert!(s.resolve(new.token));
+        assert_eq!(resolve_with(&s, old.token, ok), Resolution::Ignored);
+        assert_eq!(resolve_with(&s, new.token, ok), Resolution::Committed);
     }
 
     #[test]
     fn unknown_token_never_resolves() {
         let s = PreviewSession::default();
-        assert!(!s.resolve(0));
-        assert!(!s.resolve(1));
+        assert_eq!(resolve_with(&s, 0, ok), Resolution::Ignored);
+        assert_eq!(resolve_with(&s, 1, ok), Resolution::Ignored);
+    }
+
+    /// A failed clipboard write must not consume the preview: the panel still
+    /// holds the only copy of the text, and the pipeline must stay busy.
+    #[test]
+    fn failed_action_keeps_the_preview_pending_and_notifies_nobody() {
+        let s = PreviewSession::default();
+        let p = s.open(payload()).expect("open");
+        let mut notified = 0;
+
+        assert_eq!(
+            commits(&s, p.token, fail, &mut notified),
+            Resolution::Restored
+        );
+        assert_eq!(
+            notified, 0,
+            "a failed command must not release the pipeline"
+        );
+        let still_pending = s.pending().expect("preview stays pending after a failure");
+        assert_eq!(still_pending.token, p.token, "the token stays valid");
+        assert_eq!(still_pending.final_text, "final");
+
+        // Retrying with the same token now succeeds, and only then does the
+        // pipeline get its single notification.
+        assert_eq!(
+            commits(&s, p.token, ok, &mut notified),
+            Resolution::Committed
+        );
+        assert_eq!(notified, 1);
+        assert!(s.pending().is_none());
     }
 }

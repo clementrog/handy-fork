@@ -523,6 +523,70 @@ fn default_model() -> String {
 
 const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 3;
 
+/// Runtime-only post-process overrides carried by a CLI invocation
+/// (`--prompt-id`, `--model`).
+///
+/// CLI flags are runtime-only: they must never modify the persisted settings
+/// store (see AGENTS.md). One override is held at a time — the coordinator
+/// serialises recordings, so a second invocation simply supersedes a pending
+/// one — and it is consumed by the next post-processing action.
+#[derive(Default)]
+pub struct PostProcessOverrides {
+    inner: std::sync::Mutex<Option<PostProcessOverride>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PostProcessOverride {
+    pub prompt_id: Option<String>,
+    pub model: Option<String>,
+}
+
+impl PostProcessOverride {
+    pub fn is_empty(&self) -> bool {
+        self.prompt_id.is_none() && self.model.is_none()
+    }
+}
+
+impl PostProcessOverrides {
+    pub fn set(&self, override_: PostProcessOverride) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(override_);
+        }
+    }
+
+    /// Consume the pending override, if any.
+    pub fn take(&self) -> Option<PostProcessOverride> {
+        self.inner.lock().ok()?.take()
+    }
+
+    /// Drop a pending override that will never be consumed (e.g. the action it
+    /// was issued for was cancelled), so it can't leak into a later action.
+    pub fn clear(&self) {
+        let _ = self.take();
+    }
+}
+
+/// Apply an override to one in-memory copy of the settings.
+///
+/// The caller must not persist the result: that is what keeps these flags
+/// runtime-only. An unknown prompt id is ignored (warned), so a typo routes to
+/// the configured prompt instead of silently disabling post-processing.
+pub fn apply_post_process_override(settings: &mut AppSettings, override_: &PostProcessOverride) {
+    if let Some(id) = &override_.prompt_id {
+        if settings.post_process_prompts.iter().any(|p| &p.id == id) {
+            settings.post_process_selected_prompt_id = Some(id.clone());
+        } else {
+            warn!("--prompt-id '{}' not in post_process_prompts; ignoring", id);
+        }
+    }
+    if let Some(model) = &override_.model {
+        let provider_id = settings.post_process_provider_id.clone();
+        settings
+            .post_process_models
+            .insert(provider_id, model.clone());
+    }
+}
+
 fn default_settings_schema_version() -> u32 {
     CURRENT_SETTINGS_SCHEMA_VERSION
 }
@@ -1605,6 +1669,174 @@ mod tests {
         assert_eq!(
             settings.shortcut_activation,
             ShortcutActivation::HoldOrToggle
+        );
+    }
+
+    /// Preview-before-paste used to be triggered by the literal prompt id
+    /// "mode2_structured". It is now an explicit per-prompt flag, so the
+    /// migration must carry that implicit contract over once — and only for
+    /// that prompt.
+    #[test]
+    fn schema_v3_migration_flags_the_legacy_preview_prompt() {
+        let raw = serde_json::json!({
+            "settings_schema_version": 2,
+            "post_process_prompts": [
+                { "id": "mode2_structured", "name": "Mode 2", "prompt": "p" },
+                { "id": "mode1_cleanup", "name": "Mode 1", "prompt": "p" }
+            ]
+        });
+        let mut settings: AppSettings = serde_json::from_value(raw.clone()).unwrap();
+        assert!(
+            settings
+                .post_process_prompts
+                .iter()
+                .all(|p| !p.preview_before_paste),
+            "a store written before the flag existed has it off everywhere"
+        );
+
+        assert!(apply_settings_migrations(&mut settings, &raw));
+
+        let flag = |id: &str| {
+            settings
+                .post_process_prompts
+                .iter()
+                .find(|p| p.id == id)
+                .expect("prompt kept")
+                .preview_before_paste
+        };
+        assert!(
+            flag("mode2_structured"),
+            "old implicit contract carries over"
+        );
+        assert!(!flag("mode1_cleanup"), "other prompts are left alone");
+        assert_eq!(
+            settings.settings_schema_version,
+            CURRENT_SETTINGS_SCHEMA_VERSION
+        );
+    }
+
+    /// One-time: a user who turns the flag off on an already-migrated store
+    /// must not have it turned back on at the next launch.
+    #[test]
+    fn schema_v3_migration_does_not_rerun_on_a_current_store() {
+        let raw = serde_json::json!({
+            "settings_schema_version": CURRENT_SETTINGS_SCHEMA_VERSION,
+            "post_process_prompts": [
+                {
+                    "id": "mode2_structured",
+                    "name": "Mode 2",
+                    "prompt": "p",
+                    "preview_before_paste": false
+                }
+            ]
+        });
+        let mut settings: AppSettings = serde_json::from_value(raw.clone()).unwrap();
+
+        apply_settings_migrations(&mut settings, &raw);
+
+        assert!(!settings.post_process_prompts[0].preview_before_paste);
+    }
+
+    fn two_prompt_settings() -> AppSettings {
+        let mut settings = get_default_settings();
+        settings.post_process_prompts = vec![
+            LLMPrompt {
+                id: "a".into(),
+                name: "A".into(),
+                prompt: "p".into(),
+                preview_before_paste: false,
+            },
+            LLMPrompt {
+                id: "b".into(),
+                name: "B".into(),
+                prompt: "p".into(),
+                preview_before_paste: false,
+            },
+        ];
+        settings.post_process_selected_prompt_id = Some("a".into());
+        settings
+    }
+
+    /// `--prompt-id` / `--model` are runtime-only: they steer one action and
+    /// must leave the persisted store exactly as it was.
+    #[test]
+    fn cli_overrides_apply_to_a_copy_and_leave_stored_settings_untouched() {
+        let stored = two_prompt_settings();
+        let before = serde_json::to_value(&stored).expect("serialize");
+
+        let mut effective = stored.clone();
+        apply_post_process_override(
+            &mut effective,
+            &PostProcessOverride {
+                prompt_id: Some("b".into()),
+                model: Some("some-model".into()),
+            },
+        );
+
+        assert_eq!(
+            effective.post_process_selected_prompt_id.as_deref(),
+            Some("b")
+        );
+        assert_eq!(
+            effective
+                .post_process_models
+                .get(&effective.post_process_provider_id)
+                .map(String::as_str),
+            Some("some-model")
+        );
+        assert_eq!(
+            serde_json::to_value(&stored).expect("serialize"),
+            before,
+            "the persisted settings must not change"
+        );
+        assert_eq!(stored.post_process_selected_prompt_id.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn cli_override_with_an_unknown_prompt_id_is_ignored() {
+        let mut settings = two_prompt_settings();
+        apply_post_process_override(
+            &mut settings,
+            &PostProcessOverride {
+                prompt_id: Some("nope".into()),
+                model: None,
+            },
+        );
+        assert_eq!(
+            settings.post_process_selected_prompt_id.as_deref(),
+            Some("a"),
+            "a typo must not silently reroute post-processing"
+        );
+    }
+
+    /// The override belongs to one action: the next one must not inherit it.
+    #[test]
+    fn pending_override_is_consumed_once() {
+        let overrides = PostProcessOverrides::default();
+        assert_eq!(overrides.take(), None);
+
+        overrides.set(PostProcessOverride {
+            prompt_id: Some("b".into()),
+            model: None,
+        });
+        assert_eq!(
+            overrides.take(),
+            Some(PostProcessOverride {
+                prompt_id: Some("b".into()),
+                model: None
+            })
+        );
+        assert_eq!(overrides.take(), None, "a second action gets no override");
+
+        overrides.set(PostProcessOverride {
+            prompt_id: Some("b".into()),
+            model: None,
+        });
+        overrides.clear();
+        assert_eq!(
+            overrides.take(),
+            None,
+            "a cancelled action drops its override"
         );
     }
 

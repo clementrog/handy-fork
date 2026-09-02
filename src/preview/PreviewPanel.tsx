@@ -89,8 +89,15 @@ const PreviewPanel: React.FC = () => {
   };
 
   const handleCopy = async () => {
-    await invoke("preview_copy", { token, text });
-    setCopied(true);
+    try {
+      await invoke("preview_copy", { token, text });
+      setCopied(true);
+    } catch (error) {
+      // The backend keeps the preview open when the clipboard write fails —
+      // this panel is holding the only copy of the text, so leave it be.
+      console.error("Failed to copy transcription:", error);
+      setCopied(false);
+    }
   };
 
   const handleCancel = () => {

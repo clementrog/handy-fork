@@ -1,11 +1,33 @@
 //! Commands backing the editable pre-paste preview window.
 //!
 //! Every resolving command carries the token it was shown with; see
-//! `preview_panel::resolve_preview` for the one-shot contract.
+//! `preview_panel::resolve_with` for the one-shot contract.
 
-use crate::preview_panel::{resolve_preview, PreviewPayload, PreviewSession};
+use crate::preview_panel::{
+    commit_preview, reopen_preview, resolve_with, PreviewPayload, PreviewSession, Resolution,
+};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+
+/// Run one token-guarded preview command and apply its outcome to the window:
+/// a committed preview closes and releases the pipeline, a failed one stays
+/// open holding the text.
+fn resolve<F>(app: &AppHandle, token: u32, act: F) -> Resolution
+where
+    F: FnOnce(&PreviewPayload) -> Result<(), String>,
+{
+    let Some(session) = app.try_state::<PreviewSession>() else {
+        log::error!("PreviewSession state missing; ignoring preview command");
+        return Resolution::Ignored;
+    };
+    let resolution = resolve_with(&session, token, act);
+    match resolution {
+        Resolution::Committed => commit_preview(app),
+        Resolution::Restored => reopen_preview(app),
+        Resolution::Ignored => {}
+    }
+    resolution
+}
 
 /// Never lose text: put it on the clipboard (so ⌘V recovers it) and surface
 /// the shared paste-error toast.
@@ -27,22 +49,29 @@ pub fn preview_pending(app: AppHandle) -> Option<PreviewPayload> {
 
 /// Copy the (possibly edited) text to the clipboard and close the preview.
 /// The most reliable action: the user pastes it wherever they want.
+///
+/// If the clipboard write fails the preview is reopened rather than closed —
+/// it is holding the only copy of the text, so closing it would destroy the
+/// result of the whole dictation.
 #[tauri::command]
 #[specta::specta]
 pub fn preview_copy(app: AppHandle, token: u32, text: String) -> Result<(), String> {
-    if !resolve_preview(&app, token) {
-        return Ok(());
+    let write = |_: &PreviewPayload| {
+        app.clipboard()
+            .write_text(text.clone())
+            .map_err(|e| format!("Failed to copy to clipboard: {}", e))
+    };
+    match resolve(&app, token, write) {
+        Resolution::Restored => Err("Failed to copy to clipboard".to_string()),
+        _ => Ok(()),
     }
-    app.clipboard()
-        .write_text(text)
-        .map_err(|e| format!("Failed to copy to clipboard: {}", e))
 }
 
 /// Close the preview without inserting anything.
 #[tauri::command]
 #[specta::specta]
 pub fn preview_cancel(app: AppHandle, token: u32) {
-    resolve_preview(&app, token);
+    resolve(&app, token, |_| Ok(()));
 }
 
 /// Insert the (possibly edited) text into the previously active app.
@@ -55,7 +84,10 @@ pub fn preview_cancel(app: AppHandle, token: u32) {
 #[tauri::command]
 #[specta::specta]
 pub fn preview_paste(app: AppHandle, token: u32, text: String) -> Result<(), String> {
-    if !resolve_preview(&app, token) {
+    // Pasting needs the preview hidden and focus handed back first, so it
+    // commits up front; the delayed paste below keeps the text recoverable on
+    // every failure path instead of reopening.
+    if resolve(&app, token, |_| Ok(())) != Resolution::Committed {
         return Ok(());
     }
 

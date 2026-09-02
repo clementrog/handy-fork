@@ -860,44 +860,18 @@ pub fn run(cli_args: CliArgs) {
     if !headless_mode {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             log::info!("single_instance handler fired with args: {:?}", args);
-            // Extract optional --prompt-id and --model overrides; apply atomically
-            // before forwarding the toggle so the running pipeline picks them up.
-            let extract = |flag: &str| crate::cli::cli_value(&args, flag);
-            let prompt_id = extract("--prompt-id");
-            let model = extract("--model");
-            log::info!(
-                "extracted overrides: prompt_id={:?}, model={:?}",
-                prompt_id,
-                model
-            );
-            if prompt_id.is_some() || model.is_some() {
-                let mut settings = crate::settings::get_settings(app);
-                if let Some(id) = prompt_id {
-                    if settings.post_process_prompts.iter().any(|p| p.id == id) {
-                        log::info!("setting post_process_selected_prompt_id={}", id);
-                        settings.post_process_selected_prompt_id = Some(id);
-                    } else {
-                        log::warn!("--prompt-id '{}' not in post_process_prompts; ignoring", id);
-                    }
-                }
-                if let Some(m) = model {
-                    let provider_id = settings.post_process_provider_id.clone();
-                    log::info!("setting post_process_models[{}]={}", provider_id, m);
-                    settings.post_process_models.insert(provider_id, m);
-                }
-                crate::settings::write_settings(app, settings);
-                // Auto-save's spawned task isn't reliably flushed before this
-                // closure returns (the second instance exits and the first's
-                // tokio runtime may not have ticked yet), so flush synchronously.
-                use tauri_plugin_store::StoreExt;
-                match app.store(crate::portable::store_path(
-                    crate::settings::SETTINGS_STORE_PATH,
-                )) {
-                    Ok(store) => match store.save() {
-                        Ok(()) => log::info!("write_settings completed and store.save() flushed"),
-                        Err(e) => log::error!("store.save() failed: {}", e),
-                    },
-                    Err(e) => log::error!("re-acquiring store for save failed: {}", e),
+            // `--prompt-id` / `--model` are runtime-only overrides for the
+            // action this invocation triggers: they are parked in managed state
+            // for the next post-processing run and never touch the settings
+            // store (see AGENTS.md, "CLI Parameters").
+            let override_ = crate::settings::PostProcessOverride {
+                prompt_id: crate::cli::cli_value(&args, "--prompt-id"),
+                model: crate::cli::cli_value(&args, "--model"),
+            };
+            if !override_.is_empty() {
+                log::info!("post-process overrides for this action: {:?}", override_);
+                if let Some(state) = app.try_state::<crate::settings::PostProcessOverrides>() {
+                    state.set(override_);
                 }
             }
 
@@ -1026,6 +1000,7 @@ pub fn run(cli_args: CliArgs) {
             app.manage(TranscriptionCoordinator::new(app_handle.clone()));
             app.manage(preview_focus::PreviewFocus::default());
             app.manage(preview_panel::PreviewSession::default());
+            app.manage(settings::PostProcessOverrides::default());
 
             // Give the live-subtitle bridge an app handle for emitting events.
             live_transcription::init(&app_handle);

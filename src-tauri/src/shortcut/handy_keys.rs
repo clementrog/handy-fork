@@ -28,7 +28,7 @@
 //! via Tauri's event system.
 
 use handy_keys::{Hotkey, HotkeyId, HotkeyManager, HotkeyState, KeyboardListener};
-use log::{debug, error, info, warn};
+use log::{debug, error, info};
 use serde::Serialize;
 use specta::Type;
 use std::collections::HashMap;
@@ -142,6 +142,9 @@ pub struct HandyKeysState {
     manager: Mutex<ManagerChannel>,
     /// Recording listener for UI key capture (only active during recording)
     recording_listener: Mutex<Option<KeyboardListener>>,
+    /// Handle of the capture loop that polls `recording_listener`, so teardown
+    /// can confirm the thread is gone rather than assume it.
+    recording_thread: Mutex<Option<JoinHandle<()>>>,
     /// Flag indicating if we're in recording mode
     is_recording: AtomicBool,
     /// The binding ID being recorded (if any)
@@ -178,6 +181,7 @@ impl HandyKeysState {
                 generation: 0,
             }),
             recording_listener: Mutex::new(None),
+            recording_thread: Mutex::new(None),
             is_recording: AtomicBool::new(false),
             recording_binding_id: Mutex::new(None),
             recording_running: Arc::new(AtomicBool::new(false)),
@@ -200,6 +204,7 @@ impl HandyKeysState {
                 generation: 0,
             }),
             recording_listener: Mutex::new(None),
+            recording_thread: Mutex::new(None),
             is_recording: AtomicBool::new(false),
             recording_binding_id: Mutex::new(None),
             recording_running: Arc::new(AtomicBool::new(false)),
@@ -289,13 +294,20 @@ impl HandyKeysState {
     pub fn shutdown(&self) -> Result<(), String> {
         // Drop any in-flight UI key-capture listener first: it is a second
         // input listener that must not outlive the manager being torn down.
-        // stop_recording clears the flags (so the capture loop exits) and
-        // drops the listener; a lock failure is logged, not fatal.
+        // Fail closed if that can't be confirmed — we still ask the manager to
+        // stop, but we latch the unsafe state so a later restart can't spawn a
+        // second manager over an input listener we never saw die, and the
+        // caller surfaces "restart required" instead of a clean switch.
         if let Err(e) = self.stop_recording() {
-            warn!(
-                "handy-keys: could not stop key capture during shutdown: {}",
+            error!(
+                "handy-keys: key capture teardown failed during shutdown: {}",
                 e
             );
+            if let Ok(mut mgr) = self.manager.lock() {
+                let _ = mgr.sender.send(ManagerCommand::Shutdown);
+                mgr.status = ManagerStatus::StopTimedOut;
+            }
+            return Err(e);
         }
 
         // Signal shutdown and take ownership of the running handle. We replace
@@ -335,6 +347,10 @@ impl HandyKeysState {
             Err(Self::TIMED_OUT_MSG.into())
         }
     }
+
+    const CAPTURE_TIMED_OUT_MSG: &'static str =
+        "handy-keys shortcut-capture listener did not stop; a second input \
+         listener may still be active. Restart Handy to remove it.";
 
     const TIMED_OUT_MSG: &'static str =
         "handy-keys keyboard hook did not stop; the system-wide event tap may \
@@ -691,9 +707,12 @@ impl HandyKeysState {
         // Start a thread to emit key events to the frontend
         let app_clone = app.clone();
         let recording_running = Arc::clone(&self.recording_running);
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             Self::recording_loop(app_clone, recording_running);
         });
+        if let Ok(mut slot) = self.recording_thread.lock() {
+            *slot = Some(handle);
+        }
 
         debug!("Started handy-keys recording mode");
         Ok(())
@@ -735,7 +754,12 @@ impl HandyKeysState {
         debug!("Recording loop ended");
     }
 
-    /// Stop recording mode
+    /// Stop recording mode.
+    ///
+    /// Returns `Err` if the capture loop could not be confirmed stopped: it
+    /// polls the listener, so a thread still running after the flag is cleared
+    /// means a second input listener may still be live. Callers must treat that
+    /// as unsafe rather than as a clean stop.
     pub fn stop_recording(&self) -> Result<(), String> {
         self.is_recording.store(false, Ordering::SeqCst);
         self.recording_running.store(false, Ordering::SeqCst);
@@ -753,6 +777,20 @@ impl HandyKeysState {
                 .lock()
                 .map_err(|_| "Failed to lock recording_binding_id")?;
             *binding = None;
+        }
+
+        // Join outside the locks above: the loop takes `recording_listener` on
+        // every tick, so waiting for it while holding that lock would deadlock.
+        let handle = self
+            .recording_thread
+            .lock()
+            .map_err(|_| "Failed to lock recording_thread")?
+            .take();
+        if let Some(handle) = handle {
+            if !Self::join_with_timeout(handle) {
+                error!("handy-keys key-capture thread did not stop within 500ms");
+                return Err(Self::CAPTURE_TIMED_OUT_MSG.into());
+            }
         }
 
         debug!("Stopped handy-keys recording mode");

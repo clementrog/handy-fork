@@ -853,9 +853,6 @@ impl AudioRecordingManager {
                             },
                         );
                         debug!("Recording requested for binding {binding_id}");
-                        // Best-effort: begin live draft subtitles alongside the
-                        // recording. Gated/no-op when the feature is unavailable.
-                        crate::live_transcription::start_session(&self.app_handle);
                         return Ok(RecordingReadiness {
                             receiver,
                             generation,

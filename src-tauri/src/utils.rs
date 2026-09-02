@@ -105,6 +105,12 @@ pub fn cancel_current_operation(app: &AppHandle) {
     // Unload model if immediate unload is enabled
     tm.maybe_unload_immediately("cancellation");
 
+    // A CLI override was issued for the action just cancelled; drop it so it
+    // can't silently apply to an unrelated later one.
+    if let Some(overrides) = app.try_state::<crate::settings::PostProcessOverrides>() {
+        overrides.clear();
+    }
+
     // Notify coordinator so it can keep lifecycle state coherent.
     if let Some(coordinator) = app.try_state::<TranscriptionCoordinator>() {
         coordinator.notify_cancel(recording_was_active);

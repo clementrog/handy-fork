@@ -141,6 +141,37 @@ fn should_use_streaming_overlay(style: OverlayStyle, is_streaming: bool) -> bool
     style == OverlayStyle::Live && is_streaming
 }
 
+/// Which producer owns the overlay's live text for one recording. Exactly one,
+/// so partial text from two sources can never interleave in the Live panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiveTextSource {
+    /// The model transcribes incrementally and emits into the Live panel.
+    NativeStream,
+    /// Experimental macOS draft subtitles stand in for a model that can't stream.
+    DraftSubtitles,
+    /// No live text: the compact pill, or the overlay is off.
+    None,
+}
+
+/// Arbitrate the live-text producer from the *planned* streaming capability —
+/// the same advertised capability that picks the VAD policy — decided once
+/// before any audio flows.
+///
+/// Deliberately not a function of [`TranscriptionManager::is_streaming`]:
+/// `start_stream()` clears that flag and its worker only raises it after the
+/// model has loaded and the stream has actually begun. At recording-start time
+/// it therefore still reads `false` for a streaming model, and arbitrating on
+/// it starts draft subtitles as a second producer.
+fn live_text_source(streaming_planned: bool, subtitles_available: bool) -> LiveTextSource {
+    if streaming_planned {
+        LiveTextSource::NativeStream
+    } else if subtitles_available {
+        LiveTextSource::DraftSubtitles
+    } else {
+        LiveTextSource::None
+    }
+}
+
 async fn post_process_transcription(settings: &AppSettings, transcription: &str) -> Option<String> {
     if is_blank_transcription(transcription) {
         debug!("Post-processing skipped because the transcription is empty");
@@ -419,17 +450,20 @@ pub(crate) struct ProcessedTranscription {
     pub final_text: String,
     pub post_processed_text: Option<String>,
     pub post_process_prompt: Option<String>,
+    /// Set when the effective prompt asked to be reviewed before pasting; the
+    /// value is the label shown in the preview window. Resolved here so it
+    /// reflects the same (possibly CLI-overridden) prompt the text ran through.
+    pub preview_label: Option<String>,
 }
 
 /// If the result should open the editable preview window instead of being
 /// auto-pasted, returns the label to show there (the prompt's name). Driven by
 /// the prompt's explicit `preview_before_paste` setting, so any post-process
 /// prompt can opt in from the settings UI or via `--prompt-id` routing.
-fn preview_prompt_name(app: &AppHandle, post_process: bool) -> Option<String> {
+fn preview_prompt_name(settings: &AppSettings, post_process: bool) -> Option<String> {
     if !post_process {
         return None;
     }
-    let settings = get_settings(app);
     let id = settings.post_process_selected_prompt_id.as_deref()?;
     settings
         .post_process_prompts
@@ -464,7 +498,18 @@ pub(crate) async fn process_transcription_output(
     transcription: &str,
     post_process: bool,
 ) -> ProcessedTranscription {
-    let settings = get_settings(app);
+    let mut settings = get_settings(app);
+    // A CLI invocation may have parked runtime-only routing for this action.
+    // Applied to this local copy only — never written back to the store.
+    if post_process {
+        if let Some(override_) = app
+            .try_state::<crate::settings::PostProcessOverrides>()
+            .and_then(|s| s.take())
+        {
+            debug!("Applying runtime post-process override: {:?}", override_);
+            crate::settings::apply_post_process_override(&mut settings, &override_);
+        }
+    }
     let mut final_text = transcription.to_string();
     let mut post_processed_text: Option<String> = None;
     let mut post_process_prompt: Option<String> = None;
@@ -502,6 +547,7 @@ pub(crate) async fn process_transcription_output(
         final_text,
         post_processed_text,
         post_process_prompt,
+        preview_label: preview_prompt_name(&settings, post_process),
     }
 }
 
@@ -562,12 +608,14 @@ impl ShortcutAction for TranscribeAction {
         // doesn't stream (or whose capability is not known yet) gets the compact
         // pill instead of an oversized transparent live window.
         let overlay_started = Instant::now();
+        // Live draft subtitles (experimental, macOS) reuse the Live panel, so a
+        // non-streaming model still gets one when subtitles are available.
+        let live_text = live_text_source(
+            model_supports_streaming,
+            crate::live_transcription::is_enabled(app),
+        );
         match settings.overlay_style {
-            // Live draft subtitles (experimental, macOS) reuse the Live panel so
-            // partial text has somewhere to render even for non-streaming models.
-            OverlayStyle::Live
-                if model_supports_streaming || crate::live_transcription::is_enabled(app) =>
-            {
+            OverlayStyle::Live if live_text != LiveTextSource::None => {
                 utils::show_streaming_overlay(app)
             }
             OverlayStyle::Live | OverlayStyle::Minimal => show_recording_overlay(app),
@@ -592,6 +640,12 @@ impl ShortcutAction for TranscribeAction {
                     "Recording request accepted in {:?}; waiting for first microphone samples",
                     recording_start_time.elapsed()
                 );
+                // Started here, not in the audio manager, so the decision uses
+                // this recording's planned capability rather than a streaming
+                // flag that is still false at this point.
+                if live_text == LiveTextSource::DraftSubtitles {
+                    crate::live_transcription::start_session(app);
+                }
                 let generation = readiness.generation();
                 let app_clone = app.clone();
                 let rm_clone = Arc::clone(&rm);
@@ -859,8 +913,7 @@ impl ShortcutAction for TranscribeAction {
                             if processed.final_text.is_empty() {
                                 utils::hide_recording_overlay(&ah);
                                 set_tray_state(&ah, TrayIconState::Idle);
-                            } else if let Some(mode_label) = preview_prompt_name(&ah, post_process)
-                            {
+                            } else if let Some(mode_label) = processed.preview_label.clone() {
                                 // Preview-first: hand the text to the editable
                                 // preview window instead of auto-pasting.
                                 utils::hide_recording_overlay(&ah);
@@ -1034,8 +1087,8 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_unless_cancelled, is_blank_transcription, should_use_streaming_overlay,
-        strip_think_block,
+        complete_unless_cancelled, is_blank_transcription, live_text_source, preview_prompt_name,
+        should_use_streaming_overlay, strip_think_block, AppSettings, LiveTextSource,
     };
     use crate::settings::OverlayStyle;
     use std::future;
@@ -1117,5 +1170,69 @@ mod tests {
         assert!(!should_use_streaming_overlay(OverlayStyle::Live, false));
         assert!(!should_use_streaming_overlay(OverlayStyle::Minimal, true));
         assert!(!should_use_streaming_overlay(OverlayStyle::None, true));
+    }
+
+    /// Regression: draft subtitles used to be gated on
+    /// `TranscriptionManager::is_streaming()`, read at recording start. But
+    /// `start_stream()` clears that flag and its worker only raises it once the
+    /// model has loaded and the stream began, so for a streaming model it still
+    /// read `false` there and subtitles started as a second producer, racing
+    /// the real stream for the Live panel's text. Arbitration is now a pure
+    /// function of the planned capability, decided before any audio flows.
+    #[test]
+    fn streaming_model_never_also_starts_draft_subtitles() {
+        assert_eq!(live_text_source(true, true), LiveTextSource::NativeStream);
+        assert_eq!(live_text_source(true, false), LiveTextSource::NativeStream);
+    }
+
+    #[test]
+    fn draft_subtitles_fill_in_only_when_the_model_cannot_stream() {
+        assert_eq!(
+            live_text_source(false, true),
+            LiveTextSource::DraftSubtitles
+        );
+        assert_eq!(live_text_source(false, false), LiveTextSource::None);
+    }
+
+    fn settings_with_preview_prompt(preview: bool) -> AppSettings {
+        let mut settings = crate::settings::get_default_settings();
+        settings.post_process_prompts = vec![
+            crate::settings::LLMPrompt {
+                id: "structured".into(),
+                name: "Structured output".into(),
+                prompt: "p".into(),
+                preview_before_paste: preview,
+            },
+            crate::settings::LLMPrompt {
+                id: "cleanup".into(),
+                name: "Cleanup".into(),
+                prompt: "p".into(),
+                preview_before_paste: false,
+            },
+        ];
+        settings.post_process_selected_prompt_id = Some("structured".into());
+        settings
+    }
+
+    #[test]
+    fn preview_is_driven_by_the_prompts_own_flag_not_its_id() {
+        let opted_in = settings_with_preview_prompt(true);
+        assert_eq!(
+            preview_prompt_name(&opted_in, true).as_deref(),
+            Some("Structured output")
+        );
+
+        // Same prompt id, flag off: no preview.
+        assert_eq!(
+            preview_prompt_name(&settings_with_preview_prompt(false), true),
+            None
+        );
+        // A raw (non post-processed) dictation never previews.
+        assert_eq!(preview_prompt_name(&opted_in, false), None);
+
+        // Selecting a different prompt drops the preview with it.
+        let mut other = settings_with_preview_prompt(true);
+        other.post_process_selected_prompt_id = Some("cleanup".into());
+        assert_eq!(preview_prompt_name(&other, true), None);
     }
 }
