@@ -1,6 +1,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { EditorState, RangeSetBuilder } from "@codemirror/state";
+import {
+  Decoration,
+  DecorationSet,
+  EditorView,
+  ViewPlugin,
+  ViewUpdate,
+  WidgetType,
+  keymap,
+} from "@codemirror/view";
+import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import i18n, { syncLanguageFromSettings } from "@/i18n";
 import { getLanguageDirection } from "@/lib/utils/rtl";
@@ -13,53 +24,167 @@ interface PreviewPayload {
   modeLabel: string;
 }
 
-// Universal keyboard glyphs — not translatable prose, kept as constants so the
+// Key names — not translatable prose, kept as a constant so the
 // i18next/no-literal-string lint rule doesn't treat them as untranslated text.
-const KEY_ESC = "Esc";
-const KEY_CMD_ENTER = "⌘↵";
+const KEY_CMD_RETURN = "⌘ Return";
 
-function countStats(text: string) {
-  const trimmed = text.trim();
-  const words = trimmed ? trimmed.split(/\s+/).length : 0;
-  const lines = text ? text.split(/\n/).length : 0;
-  // Rough token estimate (~4 chars/token) — good enough to gauge paste size.
-  const tokens = Math.ceil(text.length / 4);
-  return { words, lines, tokens };
+const HEADING = /^#{1,3} /;
+const BULLET = /^[-*] /;
+
+class BulletWidget extends WidgetType {
+  toDOM() {
+    const el = document.createElement("span");
+    el.className = "cm-bullet";
+    el.textContent = "•";
+    return el;
+  }
+  eq() {
+    return true;
+  }
+}
+
+const hidden = Decoration.replace({});
+const bullet = Decoration.replace({ widget: new BulletWidget() });
+
+/**
+ * Live markdown rendering: headings and bullets are drawn styled while the
+ * document stays plain markdown, so what is pasted is exactly what was typed.
+ * The "# " and "- " markers are replaced inline (and treated as atomic), never
+ * removed from the text.
+ */
+const markdownLook = ViewPlugin.fromClass(
+  class {
+    decorations: DecorationSet;
+    atomic: DecorationSet;
+
+    constructor(view: EditorView) {
+      [this.decorations, this.atomic] = this.build(view);
+    }
+
+    update(update: ViewUpdate) {
+      if (update.docChanged || update.viewportChanged) {
+        [this.decorations, this.atomic] = this.build(update.view);
+      }
+    }
+
+    build(view: EditorView): [DecorationSet, DecorationSet] {
+      const all = new RangeSetBuilder<Decoration>();
+      const atomic = new RangeSetBuilder<Decoration>();
+      for (let n = 1; n <= view.state.doc.lines; n++) {
+        const line = view.state.doc.line(n);
+        const heading = HEADING.exec(line.text);
+        if (heading) {
+          all.add(line.from, line.from, Decoration.line({ class: "cm-h" }));
+          all.add(line.from, line.from + heading[0].length, hidden);
+          atomic.add(line.from, line.from + heading[0].length, hidden);
+        } else if (BULLET.test(line.text)) {
+          all.add(line.from, line.from, Decoration.line({ class: "cm-li" }));
+          all.add(line.from, line.from + 2, bullet);
+          atomic.add(line.from, line.from + 2, bullet);
+        } else if (line.text === "") {
+          all.add(line.from, line.from, Decoration.line({ class: "cm-blank" }));
+        }
+      }
+      return [all.finish(), atomic.finish()];
+    }
+  },
+  {
+    decorations: (plugin) => plugin.decorations,
+    provide: (plugin) =>
+      EditorView.atomicRanges.of(
+        (view) => view.plugin(plugin)?.atomic ?? Decoration.none,
+      ),
+  },
+);
+
+/** Enter in a bullet starts the next bullet; Enter on an empty one ends the list. */
+function continueList(view: EditorView): boolean {
+  const { state } = view;
+  const sel = state.selection.main;
+  if (!sel.empty) return false;
+  const line = state.doc.lineAt(sel.head);
+  const match = /^([-*] )(.*)$/.exec(line.text);
+  if (!match || sel.head < line.from + 2) return false;
+  if (match[2].trim() === "") {
+    view.dispatch({
+      changes: { from: line.from, to: line.to, insert: "" },
+      selection: { anchor: line.from },
+      userEvent: "delete",
+    });
+    return true;
+  }
+  view.dispatch({
+    changes: { from: sel.head, insert: "\n- " },
+    selection: { anchor: sel.head + 3 },
+    userEvent: "input",
+  });
+  return true;
 }
 
 const PreviewPanel: React.FC = () => {
   const { t } = useTranslation();
-  const [token, setToken] = useState(0);
-  const [text, setText] = useState("");
-  const [rawTranscript, setRawTranscript] = useState("");
-  const [modeLabel, setModeLabel] = useState("");
-  const [showRaw, setShowRaw] = useState(false);
   const [copied, setCopied] = useState(false);
   const [mounted, setMounted] = useState(false);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const tokenRef = useRef(0);
+  const actionsRef = useRef({ paste: () => {}, cancel: () => {} });
   const direction = getLanguageDirection(i18n.language);
 
-  const stats = useMemo(() => countStats(text), [text]);
+  const currentText = () => viewRef.current?.state.doc.toString() ?? "";
+
+  actionsRef.current = {
+    paste: () => {
+      invoke("preview_paste", { token: tokenRef.current, text: currentText() });
+    },
+    cancel: () => {
+      invoke("preview_cancel", { token: tokenRef.current });
+    },
+  };
 
   useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+
+    const makeState = (doc: string) =>
+      EditorState.create({
+        doc,
+        extensions: [
+          history(),
+          markdownLook,
+          EditorView.lineWrapping,
+          EditorView.contentAttributes.of({
+            "aria-label": t("preview.finalLabel"),
+            spellcheck: "false",
+          }),
+          keymap.of([
+            {
+              key: "Mod-Enter",
+              run: () => (actionsRef.current.paste(), true),
+            },
+            { key: "Escape", run: () => (actionsRef.current.cancel(), true) },
+            { key: "Enter", run: continueList },
+            ...defaultKeymap,
+            ...historyKeymap,
+          ]),
+        ],
+      });
+
+    const view = new EditorView({ state: makeState(""), parent: host });
+    viewRef.current = view;
+
     const applyPayload = async (payload: PreviewPayload) => {
       await syncLanguageFromSettings();
-      setToken(payload.token);
-      setText(payload.finalText);
-      setRawTranscript(payload.rawTranscript);
-      setModeLabel(payload.modeLabel);
-      setShowRaw(false);
+      tokenRef.current = payload.token;
+      // A fresh state also resets undo history between previews.
+      view.setState(makeState(payload.finalText));
+      view.dispatch({ selection: { anchor: view.state.doc.length } });
       setCopied(false);
       // Replay the mount transition each time the panel is shown.
       setMounted(false);
-      requestAnimationFrame(() => setMounted(true));
-      // Focus the editor so edits/⌘↵ work immediately.
       requestAnimationFrame(() => {
-        const el = textareaRef.current;
-        if (el) {
-          el.focus();
-          el.setSelectionRange(el.value.length, el.value.length);
-        }
+        setMounted(true);
+        view.focus();
       });
     };
 
@@ -81,16 +206,18 @@ const PreviewPanel: React.FC = () => {
     const unlistenPromise = setup();
     return () => {
       unlistenPromise.then((unlisten) => unlisten());
+      view.destroy();
+      viewRef.current = null;
     };
+    // The editor is created once; later language changes only affect labels.
   }, []);
-
-  const handlePaste = () => {
-    invoke("preview_paste", { token, text });
-  };
 
   const handleCopy = async () => {
     try {
-      await invoke("preview_copy", { token, text });
+      await invoke("preview_copy", {
+        token: tokenRef.current,
+        text: currentText(),
+      });
       setCopied(true);
     } catch (error) {
       // The backend keeps the preview open when the clipboard write fails —
@@ -100,111 +227,44 @@ const PreviewPanel: React.FC = () => {
     }
   };
 
-  const handleCancel = () => {
-    invoke("preview_cancel", { token });
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      handleCancel();
-    } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-      e.preventDefault();
-      handlePaste();
-    }
-  };
-
   return (
     <div
       dir={direction}
       className={`preview-panel${mounted ? " is-mounted" : ""}`}
-      onKeyDown={handleKeyDown}
+      onKeyDown={(e) => {
+        // The editor handles these itself; this covers focus on a button.
+        if (e.defaultPrevented) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          actionsRef.current.cancel();
+        } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          actionsRef.current.paste();
+        }
+      }}
     >
-      <header className="preview-header" data-tauri-drag-region>
-        <div className="preview-brand" data-tauri-drag-region>
-          <span className="preview-dot" aria-hidden="true" />
-          <span className="preview-title">{t("preview.title")}</span>
-        </div>
-        {modeLabel && <span className="preview-mode">{modeLabel}</span>}
-      </header>
-
-      <div className="preview-editor">
-        <textarea
-          id="preview-text"
-          ref={textareaRef}
-          className="preview-textarea"
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          spellCheck={false}
-          aria-label={t("preview.finalLabel")}
-        />
-      </div>
-
-      <div className="preview-meta">
-        <div className="preview-stats">
-          <span>{t("preview.words", { count: stats.words })}</span>
-          <span className="preview-meta-sep" aria-hidden="true">
-            ·
-          </span>
-          <span>{t("preview.lines", { count: stats.lines })}</span>
-          <span className="preview-meta-sep" aria-hidden="true">
-            ·
-          </span>
-          <span>{t("preview.tokens", { count: stats.tokens })}</span>
-        </div>
-        {rawTranscript && rawTranscript !== text && (
-          <button
-            type="button"
-            className="preview-raw-toggle"
-            onClick={() => setShowRaw((v) => !v)}
-            aria-expanded={showRaw}
-          >
-            <span className={`preview-chevron${showRaw ? " is-open" : ""}`}>
-              ›
-            </span>
-            {showRaw ? t("preview.hideRaw") : t("preview.showRaw")}
-          </button>
-        )}
-      </div>
-
-      {rawTranscript && rawTranscript !== text && showRaw && (
-        <pre className="preview-raw-text">{rawTranscript}</pre>
-      )}
-
+      <div className="preview-drag" data-tauri-drag-region />
+      <div className="preview-editor" ref={hostRef} />
       <footer className="preview-actions">
-        <div className="preview-hints">
-          <span className="preview-hint">
-            <kbd className="preview-kbd">{KEY_ESC}</kbd>
-            {t("preview.cancel")}
-          </span>
-          <span className="preview-hint">
-            <kbd className="preview-kbd">{KEY_CMD_ENTER}</kbd>
-            {t("preview.paste")}
-          </span>
-        </div>
-        <div className="preview-buttons">
-          <button
-            type="button"
-            className="preview-btn preview-btn-ghost"
-            onClick={handleCancel}
-          >
-            {t("preview.cancel")}
-          </button>
-          <button
-            type="button"
-            className="preview-btn preview-btn-secondary"
-            onClick={handleCopy}
-          >
-            {copied ? t("preview.copied") : t("preview.copy")}
-          </button>
-          <button
-            type="button"
-            className="preview-btn preview-btn-primary"
-            onClick={handlePaste}
-          >
-            {t("preview.paste")}
-          </button>
-        </div>
+        <div className="preview-spacer" data-tauri-drag-region />
+        <button
+          type="button"
+          className="preview-btn"
+          onClick={() => actionsRef.current.cancel()}
+        >
+          {t("preview.cancel")}
+        </button>
+        <button type="button" className="preview-btn" onClick={handleCopy}>
+          {copied ? t("preview.copied") : t("preview.copy")}
+        </button>
+        <button
+          type="button"
+          className="preview-btn preview-btn-primary"
+          onClick={() => actionsRef.current.paste()}
+        >
+          {t("preview.paste")}
+          <span className="preview-key">{KEY_CMD_RETURN}</span>
+        </button>
       </footer>
     </div>
   );

@@ -1,308 +1,182 @@
+/* Light, TTFW-aligned glass. The window supplies the real blur (native
+   vibrancy) and the drop shadow; the panel fills the window edge to edge, so
+   nothing is drawn outside it and nothing can be cropped. */
 :root {
-  color-scheme: dark;
-  --pv-text: rgba(255, 255, 255, 0.92);
-  --pv-text-dim: rgba(255, 255, 255, 0.55);
-  --pv-text-faint: rgba(255, 255, 255, 0.38);
-  --pv-hairline: rgba(255, 255, 255, 0.08);
-  --pv-surface: rgba(255, 255, 255, 0.05);
-  --pv-surface-hover: rgba(255, 255, 255, 0.09);
-  --pv-accent: #7c8cff;
+  color-scheme: light;
+  --pv-text: #1b1c1f;
+  --pv-text-supporting: #5e6066;
+  --pv-hairline: rgb(27 28 31 / 8%);
+  --pv-hover: rgb(27 28 31 / 5%);
+  --pv-primary: #1b1c1f;
 }
 
-/* Transparent gutter around the panel lets its soft shadow bleed. */
 .preview-panel {
   position: fixed;
-  inset: 14px;
+  inset: 0;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px 16px 12px;
-  border-radius: 20px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(20, 20, 24, 0.72);
-  -webkit-backdrop-filter: blur(28px) saturate(160%);
-  backdrop-filter: blur(28px) saturate(160%);
+  border-radius: 12px;
+  overflow: hidden;
+  /* A light veil over the native blur keeps text contrast steady on any
+     background. The inset lines are the glass edge and its top highlight. */
+  background: rgb(255 255 255 / 40%);
   box-shadow:
-    0 18px 50px rgba(0, 0, 0, 0.45),
-    0 2px 8px rgba(0, 0, 0, 0.3),
-    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    inset 0 0 0 0.5px rgb(27 28 31 / 12%),
+    inset 0 1px 0 rgb(255 255 255 / 90%),
+    inset 0 -1px 0 rgb(255 255 255 / 25%);
   color: var(--pv-text);
   font-family:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto,
+    Inter,
+    -apple-system,
+    BlinkMacSystemFont,
+    "SF Pro Text",
     sans-serif;
   font-size: 13px;
-  /* Mount transition (replayed on every show). */
   opacity: 0;
-  transform: translateY(6px) scale(0.992);
-  transition:
-    opacity 140ms ease-out,
-    transform 140ms ease-out;
+  transition: opacity 120ms ease-out;
 }
 
 .preview-panel.is-mounted {
   opacity: 1;
-  transform: none;
 }
 
-/* ---- Header ---- */
-.preview-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  /* Drag strip — feels like grabbing the panel chrome. */
-  cursor: default;
-}
-
-.preview-brand {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.preview-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--pv-accent);
-  box-shadow: 0 0 8px rgba(124, 140, 255, 0.6);
-  flex-shrink: 0;
-}
-
-.preview-title {
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
-  color: var(--pv-text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.preview-mode {
-  flex-shrink: 0;
-  max-width: 60%;
-  padding: 3px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--pv-hairline);
-  background: var(--pv-surface);
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--pv-text-dim);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+/* No title bar: the top padding and the empty footer middle are the drag area. */
+.preview-drag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 24px;
+  z-index: 1;
 }
 
 /* ---- Editor ---- */
 .preview-editor {
   flex: 1;
   min-height: 0;
-  display: flex;
-}
-
-.preview-textarea {
-  flex: 1;
-  min-height: 110px;
-  resize: none;
+  padding: 24px 28px 16px;
   box-sizing: border-box;
-  width: 100%;
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid var(--pv-hairline);
-  background: var(--pv-surface);
-  color: var(--pv-text);
-  font-family: inherit;
-  font-size: 14px;
-  line-height: 1.55;
-  transition:
-    border-color 120ms ease-out,
-    box-shadow 120ms ease-out,
-    background-color 120ms ease-out;
 }
 
-.preview-textarea::placeholder {
-  color: var(--pv-text-faint);
+.preview-editor .cm-editor {
+  height: 100%;
+  background: transparent;
+  font-size: 15px;
 }
 
-.preview-textarea:focus {
+.preview-editor .cm-editor.cm-focused {
   outline: none;
-  border-color: rgba(124, 140, 255, 0.45);
-  background: rgba(255, 255, 255, 0.06);
-  box-shadow: 0 0 0 3px rgba(124, 140, 255, 0.16);
 }
 
-/* ---- Meta row (stats + raw toggle) ---- */
-.preview-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 16px;
-}
-
-.preview-stats {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--pv-text-faint);
-  font-variant-numeric: tabular-nums;
-}
-
-.preview-meta-sep {
-  color: rgba(255, 255, 255, 0.2);
-}
-
-.preview-raw-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  background: none;
-  border: none;
-  padding: 0;
-  cursor: pointer;
+.preview-editor .cm-scroller {
   font-family: inherit;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--pv-text-dim);
-  transition: color 120ms ease-out;
-}
-
-.preview-raw-toggle:hover {
-  color: var(--pv-text);
-}
-
-.preview-chevron {
-  display: inline-block;
-  font-size: 13px;
-  line-height: 1;
-  transition: transform 140ms ease-out;
-}
-
-.preview-chevron.is-open {
-  transform: rotate(90deg);
-}
-
-.preview-raw-text {
-  margin: 0;
-  max-height: 104px;
+  line-height: 24px;
   overflow: auto;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--pv-hairline);
-  background: rgba(0, 0, 0, 0.22);
-  color: var(--pv-text-dim);
-  font-family:
-    ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
-  font-size: 11.5px;
-  line-height: 1.45;
-  white-space: pre-wrap;
-  word-break: break-word;
+  /* Scrolling still works; no drawn scrollbar. */
+  scrollbar-width: none;
 }
 
-/* ---- Footer command bar ---- */
+.preview-editor .cm-scroller::-webkit-scrollbar {
+  display: none;
+}
+
+.preview-editor .cm-content {
+  padding: 0;
+  caret-color: var(--pv-text);
+}
+
+.preview-editor .cm-cursor {
+  border-left: 1.5px solid var(--pv-text);
+}
+
+.preview-editor .cm-selectionBackground,
+.preview-editor .cm-focused .cm-selectionBackground {
+  background: rgb(27 28 31 / 14%);
+}
+
+.preview-editor .cm-line {
+  padding: 0 0 4px;
+}
+
+.preview-editor .cm-line.cm-h {
+  font-weight: 600;
+}
+
+.preview-editor .cm-line.cm-li {
+  /* Hanging indent: wrapped bullet text lines up under the first character. */
+  padding-left: 16px;
+  text-indent: -16px;
+}
+
+.preview-editor .cm-line.cm-blank {
+  height: 16px;
+  padding: 0;
+}
+
+.preview-editor .cm-bullet {
+  display: inline-block;
+  width: 16px;
+  text-indent: 0;
+  color: var(--pv-text-supporting);
+}
+
+/* ---- Footer ---- */
 .preview-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-top: 2px;
-  padding-top: 10px;
+  gap: 4px;
+  height: 52px;
+  padding: 0 12px 0 28px;
+  box-sizing: border-box;
+  flex-shrink: 0;
   border-top: 1px solid var(--pv-hairline);
 }
 
-.preview-hints {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  min-width: 0;
-  overflow: hidden;
-}
-
-.preview-hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  color: var(--pv-text-faint);
-  white-space: nowrap;
-}
-
-.preview-kbd {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 5px;
-  border-radius: 5px;
-  border: 1px solid var(--pv-hairline);
-  background: var(--pv-surface);
-  font-family: inherit;
-  font-size: 10px;
-  font-weight: 600;
-  color: var(--pv-text-dim);
-}
-
-.preview-buttons {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-shrink: 0;
+.preview-spacer {
+  flex: 1;
+  align-self: stretch;
 }
 
 .preview-btn {
-  padding: 6px 13px;
-  border-radius: 8px;
-  border: 1px solid transparent;
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color 120ms ease-out,
-    border-color 120ms ease-out,
-    transform 70ms ease-out;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--pv-text);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 20px;
+  cursor: default;
 }
 
-.preview-btn:active {
-  transform: scale(0.97);
+.preview-btn:hover {
+  background: var(--pv-hover);
 }
 
 .preview-btn:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 3px rgba(124, 140, 255, 0.3);
-}
-
-.preview-btn-ghost {
-  background: transparent;
-  color: var(--pv-text-dim);
-}
-
-.preview-btn-ghost:hover {
-  background: var(--pv-surface);
-  color: var(--pv-text);
-}
-
-.preview-btn-secondary {
-  background: var(--pv-surface);
-  border-color: var(--pv-hairline);
-  color: var(--pv-text);
-}
-
-.preview-btn-secondary:hover {
-  background: var(--pv-surface-hover);
+  box-shadow: 0 0 0 3px rgb(27 28 31 / 12%);
 }
 
 .preview-btn-primary {
-  background: rgba(255, 255, 255, 0.95);
-  color: #16161a;
+  margin-left: 4px;
+  background: var(--pv-primary);
+  color: #fff;
 }
 
 .preview-btn-primary:hover {
-  background: #ffffff;
+  background: #34363c;
+}
+
+.preview-key {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  color: rgb(255 255 255 / 60%);
 }

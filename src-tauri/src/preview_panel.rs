@@ -18,10 +18,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
-// Window is transparent; the glass panel sits inside with a margin so its soft
-// CSS shadow has room to bleed. Hence slightly larger than the visible panel.
-const PREVIEW_WIDTH: f64 = 600.0;
-const PREVIEW_HEIGHT: f64 = 440.0;
+// The panel fills the window edge to edge: blur and drop shadow come from the
+// window itself (native vibrancy and window shadow), so nothing is drawn
+// outside the panel and nothing can be cropped by the window bounds.
+const PREVIEW_WIDTH: f64 = 560.0;
+const PREVIEW_HEIGHT: f64 = 320.0;
 
 /// Are we currently executing on the AppKit main thread?
 #[cfg(target_os = "macos")]
@@ -163,15 +164,17 @@ pub fn create_preview_panel(app_handle: &AppHandle) {
         WebviewUrl::App("src/preview/index.html".into()),
     )
     .title("Review transcription")
-    // Borderless transparent window: the frontend draws its own rounded glass
-    // panel (blur/shadow/border), so we drop all native chrome — no title bar,
-    // no traffic lights. Transparency relies on `macOSPrivateApi` (already
-    // enabled in tauri.conf.json) and mirrors the recording overlay's setup.
+    // Borderless transparent window: the frontend draws only the panel's
+    // content and edge; the native shadow follows the rounded vibrancy shape.
+    // Transparency relies on `macOSPrivateApi` (already enabled in
+    // tauri.conf.json) and mirrors the recording overlay's setup. The design is
+    // light-only, so the appearance is pinned rather than following dark mode.
     .decorations(false)
     .transparent(true)
-    .shadow(false)
+    .shadow(true)
+    .theme(Some(tauri::Theme::Light))
     .inner_size(PREVIEW_WIDTH, PREVIEW_HEIGHT)
-    .min_inner_size(420.0, 280.0)
+    .min_inner_size(420.0, 240.0)
     .resizable(true)
     .maximizable(false)
     // Non-closable so the macOS red button can't destroy the window and lose
@@ -183,6 +186,19 @@ pub fn create_preview_panel(app_handle: &AppHandle) {
     .always_on_top(true)
     .center()
     .visible(false);
+
+    // Native glass: a light popover material behind the (transparent) webview,
+    // clipped to the panel's corner radius.
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::window::{Effect, EffectsBuilder};
+        builder = builder.effects(
+            EffectsBuilder::new()
+                .effect(Effect::Popover)
+                .radius(12.0)
+                .build(),
+        );
+    }
 
     if let Some(data_dir) = crate::portable::data_dir() {
         builder = builder.data_directory(data_dir.join("webview"));
