@@ -789,6 +789,12 @@ fn run_consumer(
     let mut first_chunk_logged = false;
     let mut awaiting_first_captured_chunk: Option<Instant> = None;
     let mut capture_ready_tx: Option<mpsc::Sender<()>> = None;
+    // Bluetooth headsets (AirPods) deliver exact-zero callbacks for a few
+    // hundred ms while the link switches to the call profile. Readiness waits
+    // for the first non-zero sample, but never longer than this, so a mic that
+    // is genuinely silent can't suppress the ready cue.
+    const READY_ZERO_FALLBACK: Duration = Duration::from_millis(1500);
+    let mut ready_wait_started: Option<Instant> = None;
 
     // ---------- spectrum visualisation setup ---------------------------- //
     const BUCKETS: usize = 16;
@@ -880,6 +886,7 @@ fn run_consumer(
                     );
                     awaiting_first_captured_chunk = Some(Instant::now());
                     capture_ready_tx = Some(ready_tx);
+                    ready_wait_started = Some(Instant::now());
                     stop_flag.store(false, Ordering::Relaxed);
                     vad_policy = policy;
                     processed_samples.clear();
@@ -1047,11 +1054,26 @@ fn run_consumer(
                     started.elapsed()
                 );
             }
-            if let Some(ready_tx) = capture_ready_tx.take() {
+            if capture_ready_tx.is_some() {
                 // Signal only after this chunk has passed through the visualizer
-                // and resampler. Silence still counts: readiness means the host
-                // is delivering samples, not that VAD has detected speech.
-                let _ = ready_tx.send(());
+                // and resampler. Readiness means the host is delivering real
+                // input: an all-zero chunk is a headset still switching profile,
+                // not a live mic. VAD speech detection is still not required.
+                let live = raw.iter().any(|&s| s != 0.0);
+                let timed_out =
+                    ready_wait_started.map_or(false, |t| t.elapsed() >= READY_ZERO_FALLBACK);
+                if live || timed_out {
+                    if let Some(started) = ready_wait_started.take() {
+                        log::debug!(
+                            "capture ready {:?} after Cmd::Start (live samples: {})",
+                            started.elapsed(),
+                            live
+                        );
+                    }
+                    if let Some(ready_tx) = capture_ready_tx.take() {
+                        let _ = ready_tx.send(());
+                    }
+                }
             }
         }
     }

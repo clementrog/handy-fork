@@ -2,7 +2,7 @@
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
 use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error, VadPolicy};
-use crate::managers::audio::AudioRecordingManager;
+use crate::managers::audio::{AudioRecordingManager, ReadinessWait};
 use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
 use crate::managers::transcription::StreamWorkKind;
@@ -677,14 +677,42 @@ impl ShortcutAction for TranscribeAction {
                     "Recording request accepted in {:?}; waiting for first microphone samples",
                     recording_start_time.elapsed()
                 );
-                let generation = readiness.generation();
                 let app_clone = app.clone();
                 let rm_clone = Arc::clone(&rm);
                 std::thread::spawn(move || {
-                    if !readiness.wait() {
-                        debug!("Microphone readiness wait ended without receiving samples");
-                        return;
+                    // Longer than the recorder's all-zero fallback, so a slow
+                    // but live headset is never mistaken for a dead stream.
+                    const STALL_TIMEOUT: Duration = Duration::from_millis(2500);
+                    const MAX_STALL_RESTARTS: u32 = 2;
+                    let mut readiness = readiness;
+                    let mut restarts = 0;
+                    loop {
+                        match readiness.wait_timeout(STALL_TIMEOUT) {
+                            ReadinessWait::Ready => break,
+                            ReadinessWait::Cancelled => {
+                                debug!("Microphone readiness wait ended without receiving samples");
+                                return;
+                            }
+                            ReadinessWait::TimedOut if restarts < MAX_STALL_RESTARTS => {
+                                restarts += 1;
+                                match rm_clone
+                                    .restart_stalled_capture(readiness.generation(), vad_policy)
+                                {
+                                    Some(next) => readiness = next,
+                                    None => return,
+                                }
+                            }
+                            // Out of restarts: keep waiting rather than giving up
+                            // on a recording the user may still be making.
+                            ReadinessWait::TimedOut => {
+                                match readiness.wait_timeout(Duration::from_secs(3600)) {
+                                    ReadinessWait::Ready => break,
+                                    _ => return,
+                                }
+                            }
+                        }
                     }
+                    let generation = readiness.generation();
 
                     // Development-only preview hook for evaluating the brief
                     // arming animation on hardware that normally starts too fast

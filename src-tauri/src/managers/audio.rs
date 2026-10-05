@@ -366,9 +366,26 @@ pub struct RecordingReadiness {
     generation: u64,
 }
 
+/// Outcome of a bounded wait on [`RecordingReadiness`].
+pub enum ReadinessWait {
+    Ready,
+    /// The recording was stopped or replaced before samples arrived.
+    Cancelled,
+    /// No input arrived in time; the stream may be stalled.
+    TimedOut,
+}
+
 impl RecordingReadiness {
     pub fn wait(self) -> bool {
         self.receiver.recv().is_ok()
+    }
+
+    pub fn wait_timeout(&self, timeout: Duration) -> ReadinessWait {
+        match self.receiver.recv_timeout(timeout) {
+            Ok(()) => ReadinessWait::Ready,
+            Err(mpsc::RecvTimeoutError::Disconnected) => ReadinessWait::Cancelled,
+            Err(mpsc::RecvTimeoutError::Timeout) => ReadinessWait::TimedOut,
+        }
     }
 
     pub fn generation(&self) -> u64 {
@@ -865,6 +882,72 @@ impl AudioRecordingManager {
         } else {
             Err("Already recording".to_string())
         }
+    }
+
+    /// Rebuild a capture stream that opened but never delivered a callback.
+    ///
+    /// Bluetooth headsets (AirPods) can be opened while still in their playback
+    /// profile; the stream then goes silent after the switch to the call
+    /// profile and never produces audio. A fresh open once the profile has
+    /// settled works, which is also what the open-failure retry relies on.
+    /// Returns `None` when the recording is no longer the one that stalled
+    /// (stopped, cancelled or replaced), or the rebuild failed.
+    pub fn restart_stalled_capture(
+        &self,
+        generation: u64,
+        vad_policy: VadPolicy,
+    ) -> Option<RecordingReadiness> {
+        let state = self.state.lock().unwrap();
+        if !matches!(*state, RecordingState::Recording { .. })
+            || self.capture_generation.load(Ordering::Acquire) != generation
+        {
+            return None;
+        }
+        warn!("No microphone samples arrived; reopening the stalled capture stream");
+
+        {
+            let mut mute_guard = self.mute_state.lock().unwrap();
+            if mute_guard.did_mute {
+                restore_mute(mute_guard.prev_muted);
+                mute_guard.did_mute = false;
+            }
+        }
+        {
+            // The worker never produced a chunk, so there is nothing to
+            // drain; close() tears the stalled stream down without waiting
+            // for an end-of-stream marker.
+            let mut open_flag = self.is_open.lock().unwrap();
+            if let Some(rec) = self.recorder.lock().unwrap().as_mut() {
+                let _ = rec.close();
+            }
+            *open_flag = false;
+        }
+        *self.is_recording.lock().unwrap() = false;
+        self.invalidate_device_cache();
+
+        if let Err(e) = self.start_microphone_stream() {
+            error!("Failed to reopen stalled microphone stream: {e}");
+            return None;
+        }
+        let receiver = match self
+            .recorder
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|rec| rec.start(vad_policy))
+        {
+            Some(Ok(receiver)) => receiver,
+            _ => {
+                error!("Failed to restart recorder after reopening the stream");
+                return None;
+            }
+        };
+        let generation = self.capture_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        *self.is_recording.lock().unwrap() = true;
+        Some(RecordingReadiness {
+            receiver,
+            generation,
+        })
     }
 
     /// Replace the VAD implementation while idle. If the microphone stream is
