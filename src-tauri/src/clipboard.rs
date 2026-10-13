@@ -771,6 +771,26 @@ fn should_send_auto_submit(auto_submit: bool, paste_method: PasteMethod) -> bool
     auto_submit && paste_method != PasteMethod::None
 }
 
+/// Which sentence the notch may show after a failed paste. "Press ⌘V" is only
+/// true when the user's own setting leaves the transcript on the clipboard and
+/// reading it back confirms it is there. In every other case the way back is
+/// "Copy Last Transcript", which `remember_last_transcript` keeps honest.
+pub fn paste_failure_problem(app_handle: &AppHandle, text: &str) -> crate::overlay::OverlayProblem {
+    use crate::overlay::OverlayProblem;
+
+    let wanted = text.trim_end();
+    if !wanted.is_empty()
+        && get_settings(app_handle).clipboard_handling == ClipboardHandling::CopyToClipboard
+    {
+        if let Ok(current) = app_handle.clipboard().read_text() {
+            if current.trim_end() == wanted {
+                return OverlayProblem::PasteFailedClipboard;
+            }
+        }
+    }
+    OverlayProblem::PasteFailedMenu
+}
+
 pub fn paste(text: String, app_handle: AppHandle) -> Result<(), String> {
     let settings = get_settings(&app_handle);
     let paste_method = settings.paste_method;

@@ -120,6 +120,9 @@ pub enum OverlayPosition {
     // raw stored string to recover the old "hidden" intent as `OverlayStyle::None`.
     #[serde(alias = "none")]
     Bottom,
+    /// macOS: the overlay grows out of the notch, or comes down from the top
+    /// edge on a screen without one. Other platforms place it like `Top`.
+    Notch,
 }
 
 /// Which recording overlay to display. `Minimal` and `Live` share one base

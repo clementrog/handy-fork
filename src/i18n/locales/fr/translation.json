@@ -315,7 +315,8 @@
           "description": "Afficher un retour visuel pendant l'enregistrement et la transcription. Sur Linux, 'Aucune' est recommandé.",
           "options": {
             "bottom": "Bas",
-            "top": "Haut"
+            "top": "Haut",
+            "notch": "Encoche"
           }
         }
       },
@@ -693,7 +694,16 @@
   },
   "overlay": {
     "transcribing": "Transcription...",
-    "processing": "Traitement..."
+    "processing": "Traitement...",
+    "problem": {
+      "microphoneDenied": "L'accès au micro est désactivé.",
+      "noMicrophone": "Aucun micro trouvé.",
+      "recordingFailed": "Impossible de lancer l'enregistrement.",
+      "transcriptionFailedKept": "Transcription échouée. L'enregistrement est dans l'historique.",
+      "transcriptionFailedLost": "Transcription échouée. L'enregistrement n'a pas été conservé.",
+      "pasteFailedMenu": "Collage impossible. Menu Handy › Copier la dernière transcription.",
+      "pasteFailedClipboard": "Collage impossible. Appuyez sur ⌘V pour coller."
+    }
   },
   "preview": {
     "title": "Vérifier avant insertion",

@@ -7,7 +7,9 @@ use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
 use crate::managers::transcription::StreamWorkKind;
 use crate::managers::transcription::TranscriptionManager;
-use crate::settings::{get_settings, AppSettings, OverlayStyle, APPLE_INTELLIGENCE_PROVIDER_ID};
+use crate::settings::{
+    get_settings, AppSettings, ClipboardHandling, OverlayStyle, APPLE_INTELLIGENCE_PROVIDER_ID,
+};
 use crate::shortcut;
 use crate::tray::{set_tray_state, TrayIconState};
 use crate::utils::{
@@ -764,16 +766,19 @@ impl ShortcutAction for TranscribeAction {
             tm.cancel_stream();
             // No audio will ever reach the draft session started above.
             crate::live_transcription::stop_session();
-            utils::hide_recording_overlay(app);
             set_tray_state(app, TrayIconState::Idle);
             if let Some(err) = recording_error {
-                let error_type = if is_microphone_access_denied(&err) {
-                    "microphone_permission_denied"
+                let (error_type, problem) = if is_microphone_access_denied(&err) {
+                    (
+                        "microphone_permission_denied",
+                        utils::OverlayProblem::MicrophoneDenied,
+                    )
                 } else if is_no_input_device_error(&err) {
-                    "no_input_device"
+                    ("no_input_device", utils::OverlayProblem::NoMicrophone)
                 } else {
-                    "unknown"
+                    ("unknown", utils::OverlayProblem::RecordingFailed)
                 };
+                utils::finish_overlay_with_problem(app, problem);
                 let _ = app.emit(
                     "recording-error",
                     RecordingErrorEvent {
@@ -781,6 +786,8 @@ impl ShortcutAction for TranscribeAction {
                         detail: Some(err),
                     },
                 );
+            } else {
+                utils::hide_recording_overlay(app);
             }
         }
 
@@ -963,18 +970,27 @@ impl ShortcutAction for TranscribeAction {
                             // `transcription` is moved into the history entry.
                             let raw_transcript = transcription.clone();
 
-                            // Save to history if WAV was saved
+                            // Save to history if WAV was saved. Only a save that
+                            // succeeded counts as "in History": otherwise the text
+                            // is kept in memory, so "Copy Last Transcript" can
+                            // still hand back this dictation and never an older one.
+                            let mut saved_to_history = false;
                             if wav_saved {
-                                if let Err(err) = hm.save_entry(
+                                match hm.save_entry(
                                     file_name,
                                     transcription,
                                     post_process,
                                     processed.post_processed_text.clone(),
                                     processed.post_process_prompt.clone(),
                                 ) {
-                                    error!("Failed to save history entry: {}", err);
+                                    Ok(_) => saved_to_history = true,
+                                    Err(err) => error!("Failed to save history entry: {}", err),
                                 }
                             }
+                            utils::remember_last_transcript(
+                                &processed.final_text,
+                                saved_to_history,
+                            );
 
                             if processed.final_text.is_empty() {
                                 utils::hide_recording_overlay(&ah);
@@ -997,18 +1013,30 @@ impl ShortcutAction for TranscribeAction {
                                     // preview commands notify it finished.
                                     finish_guard.disarm();
                                 } else {
-                                    // Preview couldn't be shown. Never drop the
-                                    // text: copy it to the clipboard (so ⌘V
-                                    // recovers it) and surface the shared
-                                    // paste-error toast. The guard stays armed,
-                                    // so the pipeline returns to idle.
-                                    if let Err(e) = ah.clipboard().write_text(final_text) {
-                                        error!(
-                                            "Failed to copy preview fallback text to clipboard: {}",
-                                            e
-                                        );
+                                    // Preview couldn't be shown. The text is not
+                                    // dropped: it is kept for "Copy Last
+                                    // Transcript" above. It only goes to the
+                                    // clipboard when the user's setting leaves
+                                    // transcripts there, and the notch names
+                                    // whichever way back was confirmed. The guard
+                                    // stays armed, so the pipeline returns to idle.
+                                    if get_settings(&ah).clipboard_handling
+                                        == ClipboardHandling::CopyToClipboard
+                                    {
+                                        if let Err(e) =
+                                            ah.clipboard().write_text(final_text.clone())
+                                        {
+                                            error!(
+                                                "Failed to copy preview fallback text to clipboard: {}",
+                                                e
+                                            );
+                                        }
                                     }
                                     let _ = ah.emit("paste-error", ());
+                                    utils::finish_overlay_with_problem(
+                                        &ah,
+                                        utils::paste_failure_problem(&ah, &final_text),
+                                    );
                                 }
                             } else {
                                 let ah_clone = ah.clone();
@@ -1023,17 +1051,26 @@ impl ShortcutAction for TranscribeAction {
                                         return;
                                     }
 
-                                    match utils::paste(final_text, ah_clone.clone()) {
-                                        Ok(()) => debug!(
-                                            "Text pasted successfully in {:?}",
-                                            paste_time.elapsed()
-                                        ),
+                                    match utils::paste(final_text.clone(), ah_clone.clone()) {
+                                        Ok(()) => {
+                                            debug!(
+                                                "Text pasted successfully in {:?}",
+                                                paste_time.elapsed()
+                                            );
+                                            utils::hide_recording_overlay(&ah_clone);
+                                        }
                                         Err(e) => {
                                             error!("Failed to paste transcription: {}", e);
                                             let _ = ah_clone.emit("paste-error", ());
+                                            utils::finish_overlay_with_problem(
+                                                &ah_clone,
+                                                utils::paste_failure_problem(
+                                                    &ah_clone,
+                                                    &final_text,
+                                                ),
+                                            );
                                         }
                                     }
-                                    utils::hide_recording_overlay(&ah_clone);
                                     set_tray_state(&ah_clone, TrayIconState::Idle);
                                 })
                                 .unwrap_or_else(|e| {
@@ -1057,19 +1094,32 @@ impl ShortcutAction for TranscribeAction {
                             // Surface the failure to the UI (toast). The full
                             // message is also in handy.log via the line above.
                             let _ = ah.emit("transcription-error", err.to_string());
-                            // Save entry with empty text so user can retry
+                            // Save entry with empty text so user can retry. The
+                            // notch only says the recording is in History when
+                            // that save went through.
+                            let mut recording_kept = false;
                             if wav_saved {
-                                if let Err(save_err) = hm.save_entry(
+                                match hm.save_entry(
                                     file_name,
                                     String::new(),
                                     post_process,
                                     None,
                                     None,
                                 ) {
-                                    error!("Failed to save failed history entry: {}", save_err);
+                                    Ok(_) => recording_kept = true,
+                                    Err(save_err) => {
+                                        error!("Failed to save failed history entry: {}", save_err)
+                                    }
                                 }
                             }
-                            utils::hide_recording_overlay(&ah);
+                            utils::finish_overlay_with_problem(
+                                &ah,
+                                if recording_kept {
+                                    utils::OverlayProblem::TranscriptionFailedKept
+                                } else {
+                                    utils::OverlayProblem::TranscriptionFailedLost
+                                },
+                            );
                             set_tray_state(&ah, TrayIconState::Idle);
                         }
                     }

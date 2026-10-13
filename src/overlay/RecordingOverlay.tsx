@@ -2,6 +2,8 @@ import { listen } from "@tauri-apps/api/event";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
+import NotchOverlay, { NOTCH_BARS } from "./NotchOverlay";
+import type { NotchGeometry, NotchMode } from "./NotchOverlay";
 import { commands, events } from "@/bindings";
 import type {
   StreamPhase,
@@ -12,7 +14,24 @@ import type {
 import i18n, { syncLanguageFromSettings } from "@/i18n";
 import { getLanguageDirection } from "@/lib/utils/rtl";
 
-type OverlayState = "recording" | "streaming" | "transcribing" | "processing";
+type OverlayState =
+  | "recording"
+  | "streaming"
+  | "transcribing"
+  | "processing"
+  | "problem";
+type OverlayPlacement = "top" | "bottom" | "notch";
+
+const toPlacement = (value: string | undefined): OverlayPlacement =>
+  value === "top" || value === "notch" ? value : "bottom";
+
+// Notch bars. The 16 mic buckets run low to high frequency; pairs are spread
+// from the middle bar outwards so the loudest part of a voice sits in the
+// center. Levels rise fast and fall slower (about 50 ms up, 150 ms down at the
+// ~30 Hz the backend emits them).
+const NOTCH_BAR_BUCKETS = [3, 1, 0, 2, 4];
+const NOTCH_RISE = 0.48;
+const NOTCH_FALL = 0.2;
 
 // Number of reactive bars in the waveform (the simple, smoothed style shared by
 // every overlay form). Mic levels arrive as 16 FFT buckets; we take the first N.
@@ -39,12 +58,23 @@ const RecordingOverlay: React.FC = () => {
   const [session, setSession] = useState(0);
   // Overlay placement (top vs bottom of the screen). The Live panel grows downward
   // from a top overlay (oldest line under the pill) and upward from a bottom one.
-  const [position, setPosition] = useState<"top" | "bottom">("bottom");
+  const [position, setPosition] = useState<OverlayPlacement>("bottom");
+  // Notch placement only: the screen's notch facts, the bar levels and the
+  // sentence shown when a session ends on a problem.
+  const [notchGeometry, setNotchGeometry] = useState<NotchGeometry>({
+    notchWidth: 0,
+    topHeight: 30,
+  });
+  const [notchLevels, setNotchLevels] = useState<number[]>(
+    Array(NOTCH_BARS).fill(0),
+  );
+  const [problemKey, setProblemKey] = useState<string | null>(null);
   // True once live text overflows the cap. A top overlay fades its top edge only
   // while overflowing, so the resting first line stays crisp flush under the pill.
   const [overflowing, setOverflowing] = useState(false);
 
   const smoothedLevelsRef = useRef<number[]>(Array(16).fill(0));
+  const notchLevelsRef = useRef<number[]>(Array(NOTCH_BARS).fill(0));
   // Live-text scroll-back: the text region "sticks" to the newest line while the
   // user is at the bottom; if they scroll up to read history, auto-follow pauses
   // until they scroll back down.
@@ -71,7 +101,10 @@ const RecordingOverlay: React.FC = () => {
           setCaptureReady(false);
           smoothedLevelsRef.current = Array(16).fill(0);
           setLevels(Array(WAVE_BARS).fill(0));
+          notchLevelsRef.current = Array(NOTCH_BARS).fill(0);
+          setNotchLevels(Array(NOTCH_BARS).fill(0));
           setStreamText({ committed: "", tentative: "" });
+          setProblemKey(null);
         }
 
         await syncLanguageFromSettings();
@@ -80,9 +113,7 @@ const RecordingOverlay: React.FC = () => {
         try {
           const settings = await commands.getAppSettings();
           if (settings.status === "ok") {
-            setPosition(
-              settings.data.overlay_position === "top" ? "top" : "bottom",
-            );
+            setPosition(toPlacement(settings.data.overlay_position));
           }
         } catch {
           // Keep the previous/default placement if settings can't be read.
@@ -117,7 +148,28 @@ const RecordingOverlay: React.FC = () => {
         });
         smoothedLevelsRef.current = smoothed;
         setLevels(smoothed.slice(0, WAVE_BARS));
+
+        const notch = notchLevelsRef.current.map((prev, bar) => {
+          const bucket = NOTCH_BAR_BUCKETS[bar] * 2;
+          const target = Math.max(
+            newLevels[bucket] || 0,
+            newLevels[bucket + 1] || 0,
+          );
+          const rate = target > prev ? NOTCH_RISE : NOTCH_FALL;
+          return prev + (target - prev) * rate;
+        });
+        notchLevelsRef.current = notch;
+        setNotchLevels(notch);
       });
+
+      const unlistenGeometry = await listen<NotchGeometry>(
+        "notch-geometry",
+        (event) => setNotchGeometry(event.payload),
+      );
+
+      const unlistenProblem = await listen<string>("overlay-problem", (event) =>
+        setProblemKey(event.payload),
+      );
 
       const unlistenStream = await events.streamTextEvent.listen((event) => {
         setStreamText(event.payload);
@@ -154,6 +206,8 @@ const RecordingOverlay: React.FC = () => {
         unlistenHide();
         unlistenReady();
         unlistenLevel();
+        unlistenGeometry();
+        unlistenProblem();
         unlistenStream();
         unlistenPhase();
         unlistenSubtitle();
@@ -166,6 +220,19 @@ const RecordingOverlay: React.FC = () => {
       disposed = true;
       cleanup?.();
     };
+  }, []);
+
+  // Read the placement once at startup, so the first show of a session already
+  // renders the right overlay form.
+  useEffect(() => {
+    commands
+      .getAppSettings()
+      .then((settings) => {
+        if (settings.status === "ok") {
+          setPosition(toPlacement(settings.data.overlay_position));
+        }
+      })
+      .catch(() => {});
   }, []);
 
   // Elapsed capture timer starts only once microphone samples are flowing.
@@ -190,6 +257,38 @@ const RecordingOverlay: React.FC = () => {
     pinnedRef.current = true;
     setOverflowing(false);
   }, [session]);
+
+  // ---- Notch placement: one card for every state. It stays mounted while
+  // hidden so the next opening always starts from the closed shape.
+  if (position === "notch") {
+    const stopped =
+      state === "transcribing" ||
+      state === "processing" ||
+      (state === "streaming" && phase === "working");
+    const mode: NotchMode =
+      state === "problem"
+        ? "problem"
+        : stopped
+          ? "working"
+          : captureReady
+            ? "recording"
+            : "arming";
+    const hasLiveText =
+      state === "streaming" &&
+      (streamText.committed.length > 0 || streamText.tentative.length > 0);
+    return (
+      <NotchOverlay
+        open={isVisible}
+        geometry={notchGeometry}
+        mode={mode}
+        levels={notchLevels}
+        text={hasLiveText ? streamText : null}
+        timer={`${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`}
+        problem={problemKey ? t(`overlay.problem.${problemKey}`) : ""}
+        direction={direction}
+      />
+    );
+  }
 
   if (!isVisible) return null;
 

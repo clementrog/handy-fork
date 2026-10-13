@@ -315,7 +315,8 @@
           "description": "Where the overlay appears on screen during recording and transcription.",
           "options": {
             "bottom": "Bottom",
-            "top": "Top"
+            "top": "Top",
+            "notch": "Notch"
           }
         }
       },
@@ -696,7 +697,16 @@
   },
   "overlay": {
     "transcribing": "Transcribing...",
-    "processing": "Processing..."
+    "processing": "Processing...",
+    "problem": {
+      "microphoneDenied": "Microphone access is off.",
+      "noMicrophone": "No microphone found.",
+      "recordingFailed": "Could not start recording.",
+      "transcriptionFailedKept": "Transcription failed. The recording is in History.",
+      "transcriptionFailedLost": "Transcription failed. The recording was not kept.",
+      "pasteFailedMenu": "Could not paste. Handy menu › Copy Last Transcript.",
+      "pasteFailedClipboard": "Could not paste. Press ⌘V to paste it."
+    }
   },
   "preview": {
     "title": "Review before inserting",
