@@ -68,6 +68,7 @@ impl FinishGuard {
 }
 impl Drop for FinishGuard {
     fn drop(&mut self) {
+        crate::dictation_timing::finish_unless_pasting("ended");
         if !self.armed {
             return;
         }
@@ -543,6 +544,9 @@ pub(crate) async fn process_transcription_output(
             .and_then(|s| s.take_bound())
         {
             debug!("Applying routing bound to this recording: {:?}", route);
+            if let Some(prompt_id) = &route.prompt_id {
+                crate::dictation_timing::note("prompt", prompt_id);
+            }
             crate::settings::apply_post_process_override(&mut settings, &route);
         }
     }
@@ -590,6 +594,8 @@ pub(crate) async fn process_transcription_output(
 impl ShortcutAction for TranscribeAction {
     fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
         let start_time = Instant::now();
+        crate::dictation_timing::begin();
+        crate::dictation_timing::note("mode", binding_id);
         debug!("TranscribeAction::start called for binding: {}", binding_id);
 
         // Load model in the background
@@ -685,6 +691,7 @@ impl ShortcutAction for TranscribeAction {
         RECORDING_INPUT.store(INPUT_UNKNOWN, Ordering::Release);
         match rm.try_start_recording(&binding_id, vad_policy) {
             Ok(readiness) => {
+                crate::dictation_timing::mark("mic_open");
                 debug!(
                     "Recording request accepted in {:?}; waiting for first microphone samples",
                     recording_start_time.elapsed()
@@ -747,8 +754,10 @@ impl ShortcutAction for TranscribeAction {
                     }
 
                     if live {
+                        crate::dictation_timing::mark("capture_live");
                         debug!("Microphone is receiving samples; recording is ready");
                     } else {
+                        crate::dictation_timing::mark("capture_silent");
                         debug!("Microphone stream is open but silent; recording is marked ready");
                     }
                     RECORDING_INPUT.store(
@@ -778,6 +787,7 @@ impl ShortcutAction for TranscribeAction {
                             readiness.wait_timeout(Duration::from_secs(3600))
                         {
                             if rm_clone.is_recording_readiness_current(generation) {
+                                crate::dictation_timing::mark("capture_live");
                                 debug!("Microphone input became live after a silent start");
                                 RECORDING_INPUT.store(INPUT_LIVE, Ordering::Release);
                                 utils::emit_recording_ready(&app_clone, true);
@@ -798,6 +808,7 @@ impl ShortcutAction for TranscribeAction {
         } else {
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
+            crate::dictation_timing::finish("start_failed");
             tm.cancel_stream();
             // No audio will ever reach the draft session started above.
             crate::live_transcription::stop_session();
@@ -833,6 +844,7 @@ impl ShortcutAction for TranscribeAction {
     }
 
     fn stop(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
+        crate::dictation_timing::mark("stop");
         // Prevent a slow microphone from emitting a ready event or start chime
         // after the user has already requested stop.
         app.state::<Arc<AudioRecordingManager>>()
@@ -883,6 +895,11 @@ impl ShortcutAction for TranscribeAction {
 
             let stop_recording_time = Instant::now();
             if let Some(samples) = rm.stop_recording(&binding_id, cancel_generation) {
+                crate::dictation_timing::mark("samples");
+                crate::dictation_timing::note(
+                    "audio_s",
+                    format!("{:.2}", samples.len() as f32 / 16_000.0),
+                );
                 debug!(
                     "Recording stopped and samples retrieved in {:?}, sample count: {}",
                     stop_recording_time.elapsed(),
@@ -971,6 +988,29 @@ impl ShortcutAction for TranscribeAction {
 
                     match transcription_result {
                         Ok(transcription) => {
+                            crate::dictation_timing::mark("asr");
+                            crate::dictation_timing::note(
+                                "asr_words",
+                                transcription.split_whitespace().count(),
+                            );
+                            if let Some(draft) = crate::live_transcription::take_preview() {
+                                crate::dictation_timing::note("preview_updates", draft.updates);
+                                crate::dictation_timing::note(
+                                    "preview_tail_rewrites",
+                                    draft.tail_rewrites,
+                                );
+                                crate::dictation_timing::note(
+                                    "preview_words",
+                                    draft.text().split_whitespace().count(),
+                                );
+                                if let Some(agreement) = draft.agreement_with(&transcription) {
+                                    crate::dictation_timing::note(
+                                        "preview_agreement",
+                                        format!("{agreement:.2}"),
+                                    );
+                                }
+                                crate::dictation_timing::note("preview_curve", draft.curve());
+                            }
                             debug!(
                                 "Transcription completed in {:?}: '{}'",
                                 transcription_time.elapsed(),
@@ -995,6 +1035,7 @@ impl ShortcutAction for TranscribeAction {
                             )
                             .await
                             else {
+                                crate::dictation_timing::finish("cancelled");
                                 debug!("Transcription operation cancelled during output handling");
                                 utils::hide_recording_overlay(&ah);
                                 set_tray_state(&ah, TrayIconState::Idle);
@@ -1007,6 +1048,14 @@ impl ShortcutAction for TranscribeAction {
                                 set_tray_state(&ah, TrayIconState::Idle);
                                 return;
                             }
+
+                            if post_process {
+                                crate::dictation_timing::mark("cleanup");
+                            }
+                            crate::dictation_timing::note(
+                                "final_words",
+                                processed.final_text.split_whitespace().count(),
+                            );
 
                             // Keep the raw transcript for the preview before
                             // `transcription` is moved into the history entry.
@@ -1050,6 +1099,7 @@ impl ShortcutAction for TranscribeAction {
                                     mode_label,
                                 );
                                 if shown {
+                                    crate::dictation_timing::finish("preview");
                                     // Keep the coordinator in `Processing` until
                                     // the user resolves the preview; the
                                     // preview commands notify it finished.
@@ -1085,8 +1135,10 @@ impl ShortcutAction for TranscribeAction {
                                 let paste_time = Instant::now();
                                 let final_text = processed.final_text;
                                 let rm_for_paste = Arc::clone(&rm);
+                                crate::dictation_timing::pasting();
                                 ah.run_on_main_thread(move || {
                                     if rm_for_paste.was_cancelled_since(cancel_generation) {
+                                        crate::dictation_timing::finish("cancelled");
                                         debug!("Transcription operation cancelled before paste");
                                         utils::hide_recording_overlay(&ah_clone);
                                         set_tray_state(&ah_clone, TrayIconState::Idle);
@@ -1095,6 +1147,8 @@ impl ShortcutAction for TranscribeAction {
 
                                     match utils::paste(final_text.clone(), ah_clone.clone()) {
                                         Ok(()) => {
+                                            crate::dictation_timing::mark("paste_done");
+                                            crate::dictation_timing::finish("pasted");
                                             debug!(
                                                 "Text pasted successfully in {:?}",
                                                 paste_time.elapsed()
@@ -1102,6 +1156,7 @@ impl ShortcutAction for TranscribeAction {
                                             utils::hide_recording_overlay(&ah_clone);
                                         }
                                         Err(e) => {
+                                            crate::dictation_timing::finish("paste_failed");
                                             error!("Failed to paste transcription: {}", e);
                                             let _ = ah_clone.emit("paste-error", ());
                                             utils::finish_overlay_with_problem(
@@ -1116,6 +1171,7 @@ impl ShortcutAction for TranscribeAction {
                                     set_tray_state(&ah_clone, TrayIconState::Idle);
                                 })
                                 .unwrap_or_else(|e| {
+                                    crate::dictation_timing::finish("paste_failed");
                                     error!("Failed to run paste on main thread: {:?}", e);
                                     utils::hide_recording_overlay(&ah);
                                     set_tray_state(&ah, TrayIconState::Idle);

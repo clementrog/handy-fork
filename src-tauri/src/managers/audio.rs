@@ -679,6 +679,7 @@ impl AudioRecordingManager {
                 // try_start_recording this now fires on every keypress in
                 // always-on mode.
                 trace!("Microphone stream already active");
+                crate::dictation_timing::note("mic_stream", "kept_open");
                 return Ok(());
             }
 
@@ -755,6 +756,7 @@ impl AudioRecordingManager {
         drop(recorder_opt);
 
         *open_flag = true;
+        crate::dictation_timing::note("mic_stream", "opened");
         if let Some(unavailable_name) = resolution.unavailable_selected_microphone {
             // Do this only after the default stream opened successfully. A
             // failed fallback must not erase the user's microphone preference.

@@ -230,6 +230,7 @@ impl AudioRecorder {
                 let sample_rate = config.sample_rate().0;
                 let channels = config.channels() as usize;
 
+                crate::dictation_timing::note("mic", &device_name);
                 log::info!(
                     "Using device: {:?}\nSample rate: {}\nChannels: {}\nFormat: {:?}",
                     thread_device.name(),
@@ -899,6 +900,8 @@ fn run_consumer(
         }
 
         let mut emit = |buf: &[f32]| {
+            // First audio kept for transcription: with VAD on, the first speech.
+            crate::dictation_timing::mark("first_voice");
             out_buf.extend_from_slice(buf);
             if let Some(cb) = audio_cb {
                 cb(buf);

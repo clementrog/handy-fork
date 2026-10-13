@@ -126,6 +126,7 @@ pub(crate) fn cancel_pipeline_cleanup(app: &AppHandle) {
 /// Handles cancelling both recording and transcription operations and updates UI state.
 pub fn cancel_current_operation(app: &AppHandle) {
     info!("Initiating operation cancellation...");
+    crate::dictation_timing::finish("cancelled");
 
     // Sampled before the cleanup stops it, so the coordinator learns what was
     // running when the user asked to cancel.

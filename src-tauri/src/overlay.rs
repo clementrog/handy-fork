@@ -764,6 +764,7 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
         }
 
         let _ = overlay_window.emit("show-overlay", state);
+        crate::dictation_timing::mark("overlay_shown");
     }
 }
 

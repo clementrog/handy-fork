@@ -8,6 +8,7 @@ mod catalog;
 pub mod cli;
 mod clipboard;
 mod commands;
+mod dictation_timing;
 mod helpers;
 mod input;
 mod live_transcription;
@@ -370,6 +371,11 @@ fn initialize_core_logic(app_handle: &AppHandle) {
 
     // Create the recording overlay window (hidden by default)
     utils::create_recording_overlay(app_handle);
+    // The overlay reports the first frame it paints for a recording, so the
+    // timing line measures trigger-to-pixels, not trigger-to-request.
+    app_handle.listen("overlay-painted", |_| {
+        dictation_timing::mark("overlay_painted");
+    });
 
     // Create the editable pre-paste preview window (hidden by default)
     preview_panel::create_preview_panel(app_handle);

@@ -1,4 +1,4 @@
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import "./RecordingOverlay.css";
@@ -86,6 +86,20 @@ const RecordingOverlay: React.FC = () => {
   const capRef = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
   const direction = getLanguageDirection(i18n.language);
+
+  // Tell the backend when a recording's overlay is actually on screen (two
+  // frames after React commits it), for the dictation timing line.
+  useEffect(() => {
+    if (!isVisible || (state !== "recording" && state !== "streaming")) return;
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => void emit("overlay-painted"));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
+  }, [isVisible, state, session]);
 
   useEffect(() => {
     // The listeners are registered asynchronously, so the effect can't return
