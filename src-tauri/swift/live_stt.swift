@@ -23,7 +23,7 @@ private func logLive(_ message: String) {
 /// The on-device recogniser a draft runs on.
 ///
 /// The dictation recogniser comes first because it is the responsive one. On
-/// recordings of real dictations replayed at real speed (7 clips per cell), a
+/// recordings of real dictations replayed at real speed (8 clips per cell), a
 /// word showed a median of 0.40 s after it was spoken in French and 0.48 s in
 /// English (80 % and 56 % of words within half a second). SpeechTranscriber
 /// needed 0.59 s and 0.71 s with `fastResults`, and 6.3 s and 2.5 s without
