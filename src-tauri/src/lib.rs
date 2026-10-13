@@ -376,6 +376,12 @@ fn initialize_core_logic(app_handle: &AppHandle) {
     app_handle.listen("overlay-painted", |_| {
         dictation_timing::mark("overlay_painted");
     });
+    // Timing lines also go to their own small file: the app log is capped at
+    // 500 KB, which at debug level is a handful of dictations.
+    match app_handle.path().app_log_dir() {
+        Ok(dir) => dictation_timing::set_file(dir.join("timing.log")),
+        Err(e) => log::warn!("No log directory for the timing file: {e}"),
+    }
 
     // Create the editable pre-paste preview window (hidden by default)
     preview_panel::create_preview_panel(app_handle);

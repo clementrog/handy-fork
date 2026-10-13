@@ -123,18 +123,11 @@ struct ChatCompletionRequest {
 #[derive(Debug, Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
+    /// Token counts, when the endpoint reports them. Used only to tell
+    /// start-up time from writing time in the dictation timing line, so it is
+    /// kept untyped: no shape of `usage` may fail the response it rides on.
     #[serde(default)]
-    usage: Option<ChatUsage>,
-}
-
-/// Token counts, when the endpoint reports them. Used only to tell start-up
-/// time from writing time in the dictation timing line.
-#[derive(Debug, Deserialize)]
-struct ChatUsage {
-    #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
+    usage: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -468,10 +461,10 @@ pub async fn send_chat_completion_with_schema(
         .map_err(|e| report_reqwest_error("Failed to parse API response", &e))?;
 
     if let Some(usage) = &completion.usage {
-        if let Some(tokens) = usage.prompt_tokens {
+        if let Some(tokens) = usage.get("prompt_tokens").and_then(Value::as_u64) {
             crate::dictation_timing::note("cleanup_tokens_in", tokens);
         }
-        if let Some(tokens) = usage.completion_tokens {
+        if let Some(tokens) = usage.get("completion_tokens").and_then(Value::as_u64) {
             crate::dictation_timing::note("cleanup_tokens_out", tokens);
         }
     }

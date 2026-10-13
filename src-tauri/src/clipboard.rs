@@ -77,7 +77,7 @@ fn paste_via_clipboard(
 
     // The text reaches the target app with this keystroke; what follows
     // (modifier hold, clipboard restore) is no longer felt as waiting.
-    crate::dictation_timing::mark("paste_key");
+    crate::dictation_timing::paste_mark("paste_key");
 
     // Capture key injection errors so the original clipboard is restored before
     // propagating them to the caller.

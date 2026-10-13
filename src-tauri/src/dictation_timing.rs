@@ -1,12 +1,18 @@
-//! One `[timing]` log line per dictation: where the time went between the
-//! trigger and the paste.
+//! One `[timing]` line per dictation: where the time went between the trigger
+//! and the paste.
 //!
 //! Every mark is the number of milliseconds since the dictation was triggered,
 //! so the spans the user feels (trigger to overlay, overlay to live capture,
 //! stop to paste) are plain subtractions. The line carries no transcript text.
+//!
+//! The line goes to the app log and to `timing.log` next to it. The app log is
+//! small and rotates within a handful of dictations at debug level, so on its
+//! own it loses the lines before anyone reads them.
 
-use log::info;
-use std::sync::{Mutex, MutexGuard};
+use log::{info, warn};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 struct Trace {
@@ -16,17 +22,48 @@ struct Trace {
     epoch_ms: u128,
     marks: Vec<(&'static str, u128)>,
     notes: Vec<(&'static str, String)>,
-    /// Set once the result is handed to the main thread for pasting: from then
-    /// on the paste closure, not the pipeline's drop guard, ends the trace.
-    pasting: bool,
 }
 
-static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
+impl Trace {
+    fn mark(&mut self, name: &'static str) {
+        if self.marks.iter().all(|(existing, _)| *existing != name) {
+            let ms = self.started.elapsed().as_millis();
+            self.marks.push((name, ms));
+        }
+    }
+}
 
-fn trace() -> MutexGuard<'static, Option<Trace>> {
-    TRACE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+/// The dictation being recorded or processed.
+static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
+/// The dictation whose text is being pasted. It has its own slot because the
+/// paste runs on the main thread after the pipeline has let go: a recording
+/// queued during processing starts, and opens its own trace, while the previous
+/// paste is still sleeping through its delays.
+static PASTING: Mutex<Option<Trace>> = Mutex::new(None);
+static TIMING_FILE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Past this size the timing file is cut back to its newest half at startup.
+const TIMING_FILE_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
+fn slot(slot: &'static Mutex<Option<Trace>>) -> MutexGuard<'static, Option<Trace>> {
+    slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Keep timing lines in `path` as well as in the app log. Called once at
+/// startup; an oversized file from earlier runs is cut back first.
+pub fn set_file(path: PathBuf) {
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > TIMING_FILE_MAX_BYTES {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let lines: Vec<&str> = content.lines().collect();
+                let newest = lines[lines.len() / 2..].join("\n") + "\n";
+                if let Err(e) = std::fs::write(&path, newest) {
+                    warn!("Could not trim the timing file: {e}");
+                }
+            }
+        }
+    }
+    let _ = TIMING_FILE.set(path);
 }
 
 fn log_line(trace: &Trace, outcome: &str) {
@@ -40,19 +77,30 @@ fn log_line(trace: &Trace, outcome: &str) {
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
-    info!(
+    let line = format!(
         "[timing] outcome={} epoch_ms={} | {} | {}",
         outcome,
         trace.epoch_ms,
         marks.join(" "),
         notes.join(" ")
     );
+    info!("{line}");
+    if let Some(path) = TIMING_FILE.get() {
+        let appended = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| writeln!(file, "{line}"));
+        if let Err(e) = appended {
+            warn!("Could not write the timing line to {}: {e}", path.display());
+        }
+    }
 }
 
 /// Start the trace for a new dictation. A trace still open from the previous
 /// one (a preview left unresolved, say) is logged first so it is never lost.
 pub fn begin() {
-    let mut guard = trace();
+    let mut guard = slot(&TRACE);
     if let Some(previous) = guard.take() {
         log_line(&previous, "superseded");
     }
@@ -64,7 +112,6 @@ pub fn begin() {
             .unwrap_or(0),
         marks: Vec::new(),
         notes: Vec::new(),
-        pasting: false,
     });
 }
 
@@ -72,17 +119,14 @@ pub fn begin() {
 /// sit on a path that runs many times per dictation (every voiced frame, every
 /// preview update).
 pub fn mark(name: &'static str) {
-    if let Some(trace) = trace().as_mut() {
-        if trace.marks.iter().all(|(existing, _)| *existing != name) {
-            let ms = trace.started.elapsed().as_millis();
-            trace.marks.push((name, ms));
-        }
+    if let Some(trace) = slot(&TRACE).as_mut() {
+        trace.mark(name);
     }
 }
 
 /// Record a moment that recurs, keeping the latest occurrence.
 pub fn mark_latest(name: &'static str) {
-    if let Some(trace) = trace().as_mut() {
+    if let Some(trace) = slot(&TRACE).as_mut() {
         let ms = trace.started.elapsed().as_millis();
         match trace
             .marks
@@ -97,7 +141,7 @@ pub fn mark_latest(name: &'static str) {
 
 /// Milliseconds since the trigger, when a dictation is being traced.
 pub fn elapsed_ms() -> Option<u128> {
-    trace()
+    slot(&TRACE)
         .as_ref()
         .map(|trace| trace.started.elapsed().as_millis())
 }
@@ -105,7 +149,7 @@ pub fn elapsed_ms() -> Option<u128> {
 /// Attach a fact about this dictation (mode, device, counts). Later values for
 /// the same key replace earlier ones.
 pub fn note(key: &'static str, value: impl ToString) {
-    if let Some(trace) = trace().as_mut() {
+    if let Some(trace) = slot(&TRACE).as_mut() {
         let value = value.to_string().replace(' ', "_");
         match trace
             .notes
@@ -118,28 +162,37 @@ pub fn note(key: &'static str, value: impl ToString) {
     }
 }
 
-/// The result is on its way to the main thread for pasting.
-pub fn pasting() {
-    if let Some(trace) = trace().as_mut() {
-        trace.pasting = true;
-    }
-}
-
-/// Log the line and close the trace.
+/// Log the line and close the trace of the dictation in flight. Does nothing
+/// once the trace has been handed to the paste.
 pub fn finish(outcome: &str) {
-    if let Some(trace) = trace().take() {
+    if let Some(trace) = slot(&TRACE).take() {
         log_line(&trace, outcome);
     }
 }
 
-/// Close the trace when the pipeline ends without reaching a paste. A paste in
-/// flight closes it itself, after the keystroke.
-pub fn finish_unless_pasting(outcome: &str) {
-    let mut guard = trace();
-    if guard.as_ref().is_some_and(|trace| !trace.pasting) {
-        if let Some(trace) = guard.take() {
-            log_line(&trace, outcome);
-        }
+/// The result is on its way to the main thread for pasting: move its trace out
+/// of the way of the next dictation. From here only [`paste_mark`] and
+/// [`paste_finish`] touch it.
+pub fn pasting() {
+    let Some(trace) = slot(&TRACE).take() else {
+        return;
+    };
+    if let Some(stranded) = slot(&PASTING).replace(trace) {
+        log_line(&stranded, "superseded");
+    }
+}
+
+/// Record a moment of the paste in flight.
+pub fn paste_mark(name: &'static str) {
+    if let Some(trace) = slot(&PASTING).as_mut() {
+        trace.mark(name);
+    }
+}
+
+/// Log the line of the paste in flight and close its trace.
+pub fn paste_finish(outcome: &str) {
+    if let Some(trace) = slot(&PASTING).take() {
+        log_line(&trace, outcome);
     }
 }
 
@@ -147,16 +200,23 @@ pub fn finish_unless_pasting(outcome: &str) {
 mod tests {
     use super::*;
 
-    // The trace is one process-wide slot, so the cases run in a single test.
+    fn names(slot: &'static Mutex<Option<Trace>>) -> Vec<&'static str> {
+        super::slot(slot)
+            .as_ref()
+            .map(|trace| trace.marks.iter().map(|(name, _)| *name).collect())
+            .unwrap_or_default()
+    }
+
+    // The traces are process-wide slots, so the cases run in a single test.
     #[test]
-    fn a_trace_keeps_first_marks_latest_notes_and_closes_once() {
+    fn a_paste_keeps_its_own_trace_while_the_next_dictation_starts() {
         begin();
         mark("stop");
         mark("stop");
         note("mode", "raw");
         note("mode", "post process");
         {
-            let guard = trace();
+            let guard = slot(&TRACE);
             let open = guard.as_ref().expect("trace is open");
             // Other tests drive code that marks into the same slot, so only
             // this test's own names are checked.
@@ -165,17 +225,38 @@ mod tests {
             assert_eq!(mode, vec![&("mode", "post_process".to_string())]);
         }
 
+        // Dictation A is handed to the paste; dictation B starts before A's
+        // paste has run.
         pasting();
-        finish_unless_pasting("ended");
-        assert!(trace().is_some(), "a paste in flight keeps the trace open");
+        assert!(slot(&TRACE).is_none());
+        finish("ended");
+        assert!(
+            slot(&PASTING).is_some(),
+            "the pipeline's end must not close a paste in flight"
+        );
+        begin();
+        mark("b_only");
 
-        finish("pasted");
-        assert!(trace().is_none());
+        // A's paste marks go to A, never to B.
+        paste_mark("paste_key");
+        assert!(names(&PASTING).contains(&"paste_key"));
+        assert!(names(&PASTING).contains(&"stop"));
+        assert!(!names(&TRACE).contains(&"paste_key"));
+        assert!(!names(&PASTING).contains(&"b_only"));
+
+        // Closing A leaves B open with its own marks.
+        paste_finish("pasted");
+        assert!(slot(&PASTING).is_none());
+        assert!(names(&TRACE).contains(&"b_only"));
+        finish("cancelled");
+        assert!(slot(&TRACE).is_none());
 
         // Nothing is open: marks and notes are dropped, never panic.
         mark("late");
+        paste_mark("late");
         note("late", 1);
         finish("again");
-        assert!(trace().is_none());
+        paste_finish("again");
+        assert!(slot(&TRACE).is_none() && slot(&PASTING).is_none());
     }
 }

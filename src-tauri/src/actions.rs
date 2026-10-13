@@ -68,7 +68,7 @@ impl FinishGuard {
 }
 impl Drop for FinishGuard {
     fn drop(&mut self) {
-        crate::dictation_timing::finish_unless_pasting("ended");
+        crate::dictation_timing::finish("ended");
         if !self.armed {
             return;
         }
@@ -1138,7 +1138,7 @@ impl ShortcutAction for TranscribeAction {
                                 crate::dictation_timing::pasting();
                                 ah.run_on_main_thread(move || {
                                     if rm_for_paste.was_cancelled_since(cancel_generation) {
-                                        crate::dictation_timing::finish("cancelled");
+                                        crate::dictation_timing::paste_finish("cancelled");
                                         debug!("Transcription operation cancelled before paste");
                                         utils::hide_recording_overlay(&ah_clone);
                                         set_tray_state(&ah_clone, TrayIconState::Idle);
@@ -1147,8 +1147,8 @@ impl ShortcutAction for TranscribeAction {
 
                                     match utils::paste(final_text.clone(), ah_clone.clone()) {
                                         Ok(()) => {
-                                            crate::dictation_timing::mark("paste_done");
-                                            crate::dictation_timing::finish("pasted");
+                                            crate::dictation_timing::paste_mark("paste_done");
+                                            crate::dictation_timing::paste_finish("pasted");
                                             debug!(
                                                 "Text pasted successfully in {:?}",
                                                 paste_time.elapsed()
@@ -1156,7 +1156,7 @@ impl ShortcutAction for TranscribeAction {
                                             utils::hide_recording_overlay(&ah_clone);
                                         }
                                         Err(e) => {
-                                            crate::dictation_timing::finish("paste_failed");
+                                            crate::dictation_timing::paste_finish("paste_failed");
                                             error!("Failed to paste transcription: {}", e);
                                             let _ = ah_clone.emit("paste-error", ());
                                             utils::finish_overlay_with_problem(
@@ -1171,7 +1171,7 @@ impl ShortcutAction for TranscribeAction {
                                     set_tray_state(&ah_clone, TrayIconState::Idle);
                                 })
                                 .unwrap_or_else(|e| {
-                                    crate::dictation_timing::finish("paste_failed");
+                                    crate::dictation_timing::paste_finish("paste_failed");
                                     error!("Failed to run paste on main thread: {:?}", e);
                                     utils::hide_recording_overlay(&ah);
                                     set_tray_state(&ah, TrayIconState::Idle);
