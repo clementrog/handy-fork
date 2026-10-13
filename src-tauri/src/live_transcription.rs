@@ -208,18 +208,26 @@ mod backend {
         }
     }
 
+    /// The locale a draft can run in right now, if any: experimental features
+    /// on, and the platform reports an on-device transcriber ready for it.
+    ///
+    /// The language is resolved once here and handed back, so the caller
+    /// starts its session in the very locale that was checked. Resolving it a
+    /// second time could pick up a language detected in between, one that was
+    /// never checked and whose assets the session would then fetch.
+    fn ready_locale(app: &AppHandle) -> Option<CString> {
+        if !get_settings(app).experimental_enabled {
+            return None;
+        }
+        let (language, allow_download) = locale_for(app);
+        let locale = CString::new(language).ok()?;
+        unsafe { handy_live_stt_available(locale.as_ptr(), allow_download) }.then_some(locale)
+    }
+
     /// Whether live subtitles should run: experimental features on, and the
     /// platform reports an on-device transcriber for the current locale.
     pub fn is_enabled(app: &AppHandle) -> bool {
-        if !get_settings(app).experimental_enabled {
-            return false;
-        }
-        let (language, allow_download) = locale_for(app);
-        let locale = match CString::new(language) {
-            Ok(c) => c,
-            Err(_) => return false,
-        };
-        unsafe { handy_live_stt_available(locale.as_ptr(), allow_download) }
+        ready_locale(app).is_some()
     }
 
     /// Begin a draft-subtitle session, reporting whether it actually started.
@@ -230,22 +238,14 @@ mod backend {
     /// caller has to fall back: showing the Live panel for a session that
     /// never starts leaves an empty card up for the whole dictation.
     pub fn start_session(app: &AppHandle) -> bool {
-        if !is_enabled(app) {
+        let Some(locale) = ready_locale(app) else {
             return false;
-        }
+        };
         // Tear down any prior session first.
         if SESSION_ACTIVE.swap(true, Ordering::SeqCst) {
             unsafe { handy_live_stt_stop() };
         }
-        let (language, _) = locale_for(app);
-        crate::dictation_timing::note("preview_lang", &language);
-        let locale = match CString::new(language) {
-            Ok(c) => c,
-            Err(_) => {
-                SESSION_ACTIVE.store(false, Ordering::SeqCst);
-                return false;
-            }
-        };
+        crate::dictation_timing::note("preview_lang", locale.to_string_lossy());
         *preview() = super::PreviewLog::new();
         let started = unsafe { handy_live_stt_start(locale.as_ptr(), on_subtitle) };
         if !started {

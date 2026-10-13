@@ -480,16 +480,21 @@ private func probeReadiness(_ requested: Locale, allowDownload: Bool) {
                 // is exactly why this runs in the background: drafts stay
                 // unavailable until it lands, then switch on by themselves.
                 var installed = true
-                if let request = try await AssetInventory.assetInstallationRequest(
-                    supporting: [recogniser.module]
-                ) {
-                    if allowDownload {
+                if allowDownload {
+                    if let request = try await AssetInventory.assetInstallationRequest(
+                        supporting: [recogniser.module]
+                    ) {
                         logLive("installing on-device assets for \(locale.identifier(.bcp47))")
                         try await request.downloadAndInstall()
-                    } else {
-                        // The caller is not sure this language is one the
-                        // user speaks (the model heard it once), so nothing
-                        // is fetched for it: no draft until it is confirmed.
+                    }
+                } else {
+                    // The caller is not sure this language is one the user
+                    // speaks (the model heard it once), so nothing is asked
+                    // of the asset system beyond its current state: no
+                    // installation request, no download, and no draft until
+                    // the language is confirmed.
+                    let status = await AssetInventory.status(forModules: [recogniser.module])
+                    if status != .installed {
                         installed = false
                         logLive(
                             "on-device assets for \(locale.identifier(.bcp47)) are not installed; "
