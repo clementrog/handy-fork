@@ -701,6 +701,7 @@
     "problem": {
       "microphoneDenied": "Microphone access is off.",
       "noMicrophone": "No microphone found.",
+      "noSound": "No sound from the microphone.",
       "recordingFailed": "Could not start recording.",
       "transcriptionFailedKept": "Transcription failed. The recording is in History.",
       "transcriptionFailedLost": "Transcription failed. The recording was not kept.",

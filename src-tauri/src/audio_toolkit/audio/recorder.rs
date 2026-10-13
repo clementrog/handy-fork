@@ -21,9 +21,11 @@ use crate::audio_toolkit::{
 
 enum Cmd {
     /// Begin capturing. Carries the send timestamp so the consumer can log how
-    /// long the command sat in the channel, plus a one-shot acknowledgement
-    /// sent only after the first microphone sample chunk is processed.
-    Start(VadPolicy, Instant, mpsc::Sender<()>),
+    /// long the command sat in the channel, plus the readiness channel. It
+    /// carries `true` once the first non-zero sample is processed. If the input
+    /// stays at exact zero past the fallback delay it carries `false` first,
+    /// then `true` if real input arrives later in the same recording.
+    Start(VadPolicy, Instant, mpsc::Sender<bool>),
     Stop(mpsc::Sender<Vec<f32>>),
     Shutdown,
 }
@@ -392,7 +394,7 @@ impl AudioRecorder {
     pub fn start(
         &self,
         vad_policy: VadPolicy,
-    ) -> Result<mpsc::Receiver<()>, Box<dyn std::error::Error>> {
+    ) -> Result<mpsc::Receiver<bool>, Box<dyn std::error::Error>> {
         let tx = self
             .cmd_tx
             .as_ref()
@@ -683,6 +685,63 @@ mod tests {
     }
 
     #[test]
+    fn silent_input_is_reported_as_not_live_then_live_once_sound_arrives() {
+        let (sample_tx, sample_rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            run_consumer(
+                48_000,
+                None,
+                sample_rx,
+                cmd_rx,
+                None,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now(),
+            );
+        });
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        cmd_tx
+            .send(Cmd::Start(
+                super::VadPolicy::Disabled,
+                Instant::now(),
+                ready_tx,
+            ))
+            .expect("send start");
+
+        // Exact zeros, like a MacBook microphone with the lid closed. Nothing
+        // is reported before the fallback delay, then "ready, but silent".
+        let silence = || AudioChunk::Samples(vec![0.0; 480]);
+        sample_tx.send(silence()).expect("send silence");
+        assert!(ready_rx.recv_timeout(Duration::from_millis(15)).is_err());
+        let mut first = None;
+        for _ in 0..40 {
+            sample_tx.send(silence()).expect("send silence");
+            if let Ok(live) = ready_rx.recv_timeout(Duration::from_millis(10)) {
+                first = Some(live);
+                break;
+            }
+        }
+        assert_eq!(first, Some(false), "zeros must be reported as not live");
+
+        // Still silent: no second report.
+        sample_tx.send(silence()).expect("send silence");
+        assert!(ready_rx.recv_timeout(Duration::from_millis(30)).is_err());
+
+        // Real input arrives later in the same recording.
+        sample_tx
+            .send(AudioChunk::Samples(vec![0.25; 480]))
+            .expect("send sound");
+        assert_eq!(ready_rx.recv_timeout(Duration::from_secs(1)), Ok(true));
+
+        cmd_tx.send(Cmd::Shutdown).expect("send shutdown");
+        drop(sample_tx);
+        worker.join().expect("join consumer");
+    }
+
+    #[test]
     fn boundary_block_forwarded_before_eos() {
         let (tx, rx) = mpsc::channel();
         let stop_flag = AtomicBool::new(false);
@@ -788,12 +847,15 @@ fn run_consumer(
     // when Cmd::Start lands.
     let mut first_chunk_logged = false;
     let mut awaiting_first_captured_chunk: Option<Instant> = None;
-    let mut capture_ready_tx: Option<mpsc::Sender<()>> = None;
+    let mut capture_ready_tx: Option<mpsc::Sender<bool>> = None;
     // Bluetooth headsets (AirPods) deliver exact-zero callbacks for a few
     // hundred ms while the link switches to the call profile. Readiness waits
     // for the first non-zero sample, but never longer than this, so a mic that
     // is genuinely silent can't suppress the ready cue.
+    #[cfg(not(test))]
     const READY_ZERO_FALLBACK: Duration = Duration::from_millis(1500);
+    #[cfg(test)]
+    const READY_ZERO_FALLBACK: Duration = Duration::from_millis(40);
     let mut ready_wait_started: Option<Instant> = None;
 
     // ---------- spectrum visualisation setup ---------------------------- //
@@ -1070,8 +1132,17 @@ fn run_consumer(
                             live
                         );
                     }
-                    if let Some(ready_tx) = capture_ready_tx.take() {
-                        let _ = ready_tx.send(());
+                    if live {
+                        if let Some(ready_tx) = capture_ready_tx.take() {
+                            let _ = ready_tx.send(true);
+                        }
+                    } else if let Some(ready_tx) = &capture_ready_tx {
+                        // Only zeros so far (a muted input, or a MacBook
+                        // microphone with the lid closed). Report readiness
+                        // as silent, and keep the sender: `ready_wait_started`
+                        // is now cleared, so the next pass through here is the
+                        // first non-zero sample, reported as live.
+                        let _ = ready_tx.send(false);
                     }
                 }
             }

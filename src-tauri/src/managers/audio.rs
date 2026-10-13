@@ -362,13 +362,16 @@ fn create_audio_recorder(
 /// One recording session's first-sample notification. Waiting on this never
 /// blocks the shortcut coordinator: callers hand it to a dedicated worker.
 pub struct RecordingReadiness {
-    receiver: mpsc::Receiver<()>,
+    receiver: mpsc::Receiver<bool>,
     generation: u64,
 }
 
 /// Outcome of a bounded wait on [`RecordingReadiness`].
 pub enum ReadinessWait {
-    Ready,
+    /// The stream is delivering. `live` is false when everything so far was
+    /// exact zeros (the recorder's fallback): the same channel then reports
+    /// once more, with `live: true`, if real input arrives.
+    Ready { live: bool },
     /// The recording was stopped or replaced before samples arrived.
     Cancelled,
     /// No input arrived in time; the stream may be stalled.
@@ -382,7 +385,7 @@ impl RecordingReadiness {
 
     pub fn wait_timeout(&self, timeout: Duration) -> ReadinessWait {
         match self.receiver.recv_timeout(timeout) {
-            Ok(()) => ReadinessWait::Ready,
+            Ok(live) => ReadinessWait::Ready { live },
             Err(mpsc::RecvTimeoutError::Disconnected) => ReadinessWait::Cancelled,
             Err(mpsc::RecvTimeoutError::Timeout) => ReadinessWait::TimedOut,
         }

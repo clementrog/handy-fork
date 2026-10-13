@@ -45,6 +45,11 @@ const RecordingOverlay: React.FC = () => {
   // Stay visually in an arming state until the backend processes the first
   // actual microphone sample chunk.
   const [captureReady, setCaptureReady] = useState(false);
+  // False when the stream is open but has only delivered exact zeros (a muted
+  // input, a MacBook microphone with the lid closed). The backend reports
+  // readiness again, as live, if real input arrives later.
+  const [inputLive, setInputLive] = useState(true);
+  const readyRef = useRef(false);
   const [levels, setLevels] = useState<number[]>(Array(WAVE_BARS).fill(0));
   const [streamText, setStreamText] = useState<StreamTextEvent>({
     committed: "",
@@ -99,6 +104,8 @@ const RecordingOverlay: React.FC = () => {
         // them would overwrite that event and leave the overlay stuck arming.
         if (overlayState === "recording" || overlayState === "streaming") {
           setCaptureReady(false);
+          setInputLive(true);
+          readyRef.current = false;
           smoothedLevelsRef.current = Array(16).fill(0);
           setLevels(Array(WAVE_BARS).fill(0));
           notchLevelsRef.current = Array(NOTCH_BARS).fill(0);
@@ -131,12 +138,20 @@ const RecordingOverlay: React.FC = () => {
       const unlistenHide = await listen("hide-overlay", () => {
         setIsVisible(false);
         setCaptureReady(false);
+        readyRef.current = false;
       });
 
-      const unlistenReady = await listen("recording-ready", () => {
-        setElapsed(0);
-        setCaptureReady(true);
-      });
+      const unlistenReady = await listen<boolean | null>(
+        "recording-ready",
+        (event) => {
+          if (!readyRef.current) {
+            readyRef.current = true;
+            setElapsed(0);
+            setCaptureReady(true);
+          }
+          setInputLive(event.payload !== false);
+        },
+      );
 
       const unlistenLevel = await listen<number[]>("mic-level", (event) => {
         const newLevels = event.payload as number[];
@@ -265,14 +280,24 @@ const RecordingOverlay: React.FC = () => {
       state === "transcribing" ||
       state === "processing" ||
       (state === "streaming" && phase === "working");
+    // The stream is open but nothing comes out of it. Say so while the user is
+    // still talking, and keep saying it through the stop: there is nothing to
+    // work on, so no spinner.
+    const silent = captureReady && !inputLive;
     const mode: NotchMode =
-      state === "problem"
+      state === "problem" || silent
         ? "problem"
         : stopped
           ? "working"
           : captureReady
             ? "recording"
             : "arming";
+    const problemText =
+      state === "problem" && problemKey
+        ? t(`overlay.problem.${problemKey}`)
+        : silent
+          ? t("overlay.problem.noSound")
+          : "";
     const hasLiveText =
       state === "streaming" &&
       (streamText.committed.length > 0 || streamText.tentative.length > 0);
@@ -284,7 +309,7 @@ const RecordingOverlay: React.FC = () => {
         levels={notchLevels}
         text={hasLiveText ? streamText : null}
         timer={`${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`}
-        problem={problemKey ? t(`overlay.problem.${problemKey}`) : ""}
+        problem={problemText}
         direction={direction}
       />
     );

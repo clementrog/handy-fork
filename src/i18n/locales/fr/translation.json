@@ -698,6 +698,7 @@
     "problem": {
       "microphoneDenied": "L'accès au micro est désactivé.",
       "noMicrophone": "Aucun micro trouvé.",
+      "noSound": "Aucun son ne vient du micro.",
       "recordingFailed": "Impossible de lancer l'enregistrement.",
       "transcriptionFailedKept": "Transcription échouée. L'enregistrement est dans l'historique.",
       "transcriptionFailedLost": "Transcription échouée. L'enregistrement n'a pas été conservé.",

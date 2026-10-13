@@ -770,7 +770,10 @@ fn show_overlay_state_on_main(app_handle: &AppHandle, state: &str) {
 /// Notify the visible recording overlay that the input stream has delivered its
 /// first sample chunk. Audio feedback uses the same backend readiness signal,
 /// but this targeted event is skipped when overlays are disabled.
-pub fn emit_recording_ready(app_handle: &AppHandle) {
+///
+/// `live` is false when the stream has only produced exact zeros so far. The
+/// event is sent again with `true` if real input arrives later.
+pub fn emit_recording_ready(app_handle: &AppHandle, live: bool) {
     if !OVERLAY_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -780,7 +783,7 @@ pub fn emit_recording_ready(app_handle: &AppHandle) {
     // and then get reset back to the arming state by the frontend.
     let handle = app_handle.clone();
     let _ = app_handle.run_on_main_thread(move || {
-        let _ = handle.emit_to("recording_overlay", "recording-ready", ());
+        let _ = handle.emit_to("recording_overlay", "recording-ready", live);
     });
 }
 
@@ -890,6 +893,8 @@ pub enum OverlayProblem {
     MicrophoneDenied,
     NoMicrophone,
     RecordingFailed,
+    /// The recording ended and the input never delivered anything but zeros.
+    NoSound,
     /// Transcription failed and the recording is in History, where it can be retried.
     TranscriptionFailedKept,
     /// Transcription failed and the recording was not saved.
@@ -907,6 +912,7 @@ impl OverlayProblem {
             OverlayProblem::MicrophoneDenied => "microphoneDenied",
             OverlayProblem::NoMicrophone => "noMicrophone",
             OverlayProblem::RecordingFailed => "recordingFailed",
+            OverlayProblem::NoSound => "noSound",
             OverlayProblem::TranscriptionFailedKept => "transcriptionFailedKept",
             OverlayProblem::TranscriptionFailedLost => "transcriptionFailedLost",
             OverlayProblem::PasteFailedMenu => "pasteFailedMenu",

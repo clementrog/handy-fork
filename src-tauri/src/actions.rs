@@ -21,10 +21,19 @@ use log::{debug, error, warn};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::Manager;
 use tauri::{AppHandle, Emitter};
+
+// What the microphone has delivered in the current recording, as reported by
+// the readiness worker. Read when a recording ends empty, to tell a dead input
+// (only zeros, ever) from a user who simply said nothing.
+const INPUT_UNKNOWN: u8 = 0;
+const INPUT_SILENT: u8 = 1;
+const INPUT_LIVE: u8 = 2;
+static RECORDING_INPUT: AtomicU8 = AtomicU8::new(INPUT_UNKNOWN);
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -673,6 +682,7 @@ impl ShortcutAction for TranscribeAction {
 
         let mut recording_error: Option<String> = None;
         let recording_start_time = Instant::now();
+        RECORDING_INPUT.store(INPUT_UNKNOWN, Ordering::Release);
         match rm.try_start_recording(&binding_id, vad_policy) {
             Ok(readiness) => {
                 debug!(
@@ -688,9 +698,9 @@ impl ShortcutAction for TranscribeAction {
                     const MAX_STALL_RESTARTS: u32 = 2;
                     let mut readiness = readiness;
                     let mut restarts = 0;
-                    loop {
+                    let live = loop {
                         match readiness.wait_timeout(STALL_TIMEOUT) {
-                            ReadinessWait::Ready => break,
+                            ReadinessWait::Ready { live } => break live,
                             ReadinessWait::Cancelled => {
                                 debug!("Microphone readiness wait ended without receiving samples");
                                 return;
@@ -708,12 +718,12 @@ impl ShortcutAction for TranscribeAction {
                             // on a recording the user may still be making.
                             ReadinessWait::TimedOut => {
                                 match readiness.wait_timeout(Duration::from_secs(3600)) {
-                                    ReadinessWait::Ready => break,
+                                    ReadinessWait::Ready { live } => break live,
                                     _ => return,
                                 }
                             }
                         }
-                    }
+                    };
                     let generation = readiness.generation();
 
                     // Development-only preview hook for evaluating the brief
@@ -736,8 +746,16 @@ impl ShortcutAction for TranscribeAction {
                         return;
                     }
 
-                    debug!("Microphone is receiving samples; recording is ready");
-                    utils::emit_recording_ready(&app_clone);
+                    if live {
+                        debug!("Microphone is receiving samples; recording is ready");
+                    } else {
+                        debug!("Microphone stream is open but silent; recording is marked ready");
+                    }
+                    RECORDING_INPUT.store(
+                        if live { INPUT_LIVE } else { INPUT_SILENT },
+                        Ordering::Release,
+                    );
+                    utils::emit_recording_ready(&app_clone, live);
 
                     // The start chime is a readiness cue, so it must follow the
                     // first real input callback rather than Stream::play() or a
@@ -748,6 +766,23 @@ impl ShortcutAction for TranscribeAction {
                     }
                     if rm_clone.is_recording_readiness_current(generation) {
                         rm_clone.apply_mute();
+                    }
+
+                    // Only zeros so far. The recorder keeps the channel open and
+                    // reports once more if real input arrives (a headset that
+                    // took longer than the fallback to switch profile), so the
+                    // overlay can stop saying there is no sound. The wait ends
+                    // when the recording stops and the sender is dropped.
+                    if !live {
+                        if let ReadinessWait::Ready { live: true } =
+                            readiness.wait_timeout(Duration::from_secs(3600))
+                        {
+                            if rm_clone.is_recording_readiness_current(generation) {
+                                debug!("Microphone input became live after a silent start");
+                                RECORDING_INPUT.store(INPUT_LIVE, Ordering::Release);
+                                utils::emit_recording_ready(&app_clone, true);
+                            }
+                        }
                     }
                 });
             }
@@ -867,7 +902,14 @@ impl ShortcutAction for TranscribeAction {
                     // Tear down any streaming worker so its channel doesn't leak
                     // and block the next start_stream.
                     tm.cancel_stream();
-                    utils::hide_recording_overlay(&ah);
+                    // A recording that was reported ready but never delivered a
+                    // single non-zero sample is a dead input, not a quiet user:
+                    // say so instead of closing as if nothing had happened.
+                    if RECORDING_INPUT.load(Ordering::Acquire) == INPUT_SILENT {
+                        utils::finish_overlay_with_problem(&ah, utils::OverlayProblem::NoSound);
+                    } else {
+                        utils::hide_recording_overlay(&ah);
+                    }
                     set_tray_state(&ah, TrayIconState::Idle);
                 } else {
                     // Save WAV concurrently with transcription
