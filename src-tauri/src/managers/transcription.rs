@@ -1474,6 +1474,12 @@ impl TranscriptionManager {
                 model_detected_language,
             );
             debug!("Output language evidence: {:?}", output_language);
+            // The live draft of the next dictation runs in the language the
+            // model heard in this one.
+            if let OutputLanguageEvidence::ModelDetected(language) = &output_language {
+                crate::dictation_timing::note("lang", language);
+                crate::live_transcription::remember_language(language);
+            }
 
             (text, output_language, model_languages)
         };

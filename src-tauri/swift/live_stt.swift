@@ -20,12 +20,69 @@ private func logLive(_ message: String) {
     FileHandle.standardError.write("[live-stt] \(message)\n".data(using: .utf8)!)
 }
 
+/// The on-device recogniser a draft runs on.
+///
+/// The dictation recogniser comes first because it is the responsive one. On
+/// the user's own recordings, replayed at real speed, a word showed a median
+/// of 0.4 s after it was spoken (8 in 10 within half a second). SpeechTranscriber
+/// needed 0.6 s with `fastResults`, and several seconds without it: it then
+/// reports in bursts seconds apart, which is how the draft used to run.
+/// SpeechTranscriber stays as the fallback for locales the dictation
+/// recogniser does not cover. Draft only: the pasted text never comes from
+/// either.
+@available(macOS 26.0, *)
+private enum DraftRecogniser {
+    case dictation(DictationTranscriber)
+    case speech(SpeechTranscriber)
+
+    var module: any SpeechModule {
+        switch self {
+        case .dictation(let transcriber): return transcriber
+        case .speech(let transcriber): return transcriber
+        }
+    }
+
+    var name: String {
+        switch self {
+        case .dictation: return "dictation"
+        case .speech: return "speech"
+        }
+    }
+
+    static func make(for requested: Locale) async -> (recogniser: DraftRecogniser, locale: Locale)? {
+        if let locale = LiveSTTSession.matchedLocale(
+            for: requested, in: await DictationTranscriber.supportedLocales)
+        {
+            let transcriber = DictationTranscriber(
+                locale: locale,
+                contentHints: [],
+                transcriptionOptions: [.punctuation],
+                reportingOptions: [.volatileResults],
+                attributeOptions: []
+            )
+            return (.dictation(transcriber), locale)
+        }
+        if let locale = LiveSTTSession.matchedLocale(
+            for: requested, in: await SpeechTranscriber.supportedLocales)
+        {
+            let transcriber = SpeechTranscriber(
+                locale: locale,
+                transcriptionOptions: [],
+                reportingOptions: [.volatileResults, .fastResults],
+                attributeOptions: []
+            )
+            return (.speech(transcriber), locale)
+        }
+        return nil
+    }
+}
+
 @available(macOS 26.0, *)
 private final class LiveSTTSession {
     private let callback: SubtitleCallback
     private let requestedLocale: Locale
     private let inputFormat: AVAudioFormat
-    private var transcriber: SpeechTranscriber?
+    private var recogniser: DraftRecogniser?
     private var analyzer: SpeechAnalyzer?
     private var analyzerFormat: AVAudioFormat?
     private var converter: AVAudioConverter?
@@ -152,35 +209,24 @@ private final class LiveSTTSession {
         setupTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let supported = await SpeechTranscriber.supportedLocales
-                guard
-                    let locale = LiveSTTSession.matchedLocale(for: self.requestedLocale, in: supported)
+                guard let (recogniser, locale) = await DraftRecogniser.make(for: self.requestedLocale)
                 else {
-                    logLive(
-                        "no supported locale for \(self.requestedLocale.identifier); "
-                            + "supported: \(supported.map { $0.identifier(.bcp47) })")
+                    logLive("no supported locale for \(self.requestedLocale.identifier)")
                     return
                 }
-
-                let transcriber = SpeechTranscriber(
-                    locale: locale,
-                    transcriptionOptions: [],
-                    reportingOptions: [.volatileResults],
-                    attributeOptions: []
-                )
-                let analyzer = SpeechAnalyzer(modules: [transcriber])
-                self.transcriber = transcriber
+                let analyzer = SpeechAnalyzer(modules: [recogniser.module])
+                self.recogniser = recogniser
                 self.analyzer = analyzer
 
                 // Ensure on-device assets for the resolved locale are present.
                 if let request = try await AssetInventory.assetInstallationRequest(
-                    supporting: [transcriber]
+                    supporting: [recogniser.module]
                 ) {
                     try await request.downloadAndInstall()
                 }
 
                 let format = await SpeechAnalyzer.bestAvailableAudioFormat(
-                    compatibleWith: [transcriber]
+                    compatibleWith: [recogniser.module]
                 )
                 self.analyzerFormat = format
                 if let format {
@@ -221,11 +267,15 @@ private final class LiveSTTSession {
                 self.resultsTask = Task { [weak self] in
                     guard let self else { return }
                     do {
-                        for try await result in transcriber.results {
-                            let text = String(result.text.characters)
-                            logLive("result(final=\(result.isFinal)): \"\(text)\"")
-                            if text.isEmpty { continue }
-                            text.withCString { self.callback($0, result.isFinal) }
+                        switch recogniser {
+                        case .dictation(let transcriber):
+                            for try await result in transcriber.results {
+                                self.forward(String(result.text.characters), result.isFinal)
+                            }
+                        case .speech(let transcriber):
+                            for try await result in transcriber.results {
+                                self.forward(String(result.text.characters), result.isFinal)
+                            }
                         }
                         logLive("results stream finished normally")
                     } catch {
@@ -234,12 +284,21 @@ private final class LiveSTTSession {
                 }
 
                 try await analyzer.start(inputSequence: stream)
-                logLive("session running for locale \(locale.identifier(.bcp47))")
+                logLive(
+                    "session running for locale \(locale.identifier(.bcp47)) "
+                        + "(\(recogniser.name) recogniser)")
             } catch {
                 logLive("setup failed: \(error)")
                 self.continuation?.finish()
             }
         }
+    }
+
+    /// Hand one draft span to the app.
+    private func forward(_ text: String, _ isFinal: Bool) {
+        logLive("result(final=\(isFinal)): \"\(text)\"")
+        if text.isEmpty { return }
+        text.withCString { self.callback($0, isFinal) }
     }
 
     func feed(_ samples: UnsafePointer<Float>, _ len: Int) {
@@ -412,19 +471,12 @@ private func probeReadiness(_ requested: Locale) {
     Task {
         var ready = false
         do {
-            let supported = await SpeechTranscriber.supportedLocales
-            if let locale = LiveSTTSession.matchedLocale(for: requested, in: supported) {
-                let transcriber = SpeechTranscriber(
-                    locale: locale,
-                    transcriptionOptions: [],
-                    reportingOptions: [.volatileResults],
-                    attributeOptions: []
-                )
+            if let (recogniser, locale) = await DraftRecogniser.make(for: requested) {
                 // Installing can take a while on a metered or slow link, which
                 // is exactly why this runs in the background: drafts stay
                 // unavailable until it lands, then switch on by themselves.
                 if let request = try await AssetInventory.assetInstallationRequest(
-                    supporting: [transcriber]
+                    supporting: [recogniser.module]
                 ) {
                     logLive("installing on-device assets for \(locale.identifier(.bcp47))")
                     try await request.downloadAndInstall()

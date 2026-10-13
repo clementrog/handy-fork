@@ -53,6 +53,65 @@ mod backend {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// The language the previous dictation was spoken in, as the transcription
+    /// model identified it. The on-device recogniser handles one language per
+    /// session and cannot detect it, so with the language setting on "auto"
+    /// the next draft runs in this one rather than in the system language.
+    static LAST_LANGUAGE: Mutex<Option<String>> = Mutex::new(None);
+
+    pub(super) fn last_language() -> Option<String> {
+        LAST_LANGUAGE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// A plain language tag such as "fr" or "zh-Hant": what the model reports
+    /// and the only thing accepted back from the saved file.
+    pub(super) fn is_language_tag(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 16
+            && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    }
+
+    /// Where the last language is kept between launches, so the first
+    /// dictation after a restart does not fall back to the system language.
+    fn language_file(app: &AppHandle) -> Option<std::path::PathBuf> {
+        app.path()
+            .app_data_dir()
+            .ok()
+            .map(|dir| dir.join("live_draft_language"))
+    }
+
+    /// Called with the language a dictation turned out to be in.
+    pub fn remember_language(language: &str) {
+        let language = language.trim();
+        if !is_language_tag(language) {
+            return;
+        }
+        {
+            let mut last = LAST_LANGUAGE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if last.as_deref() == Some(language) {
+                return;
+            }
+            *last = Some(language.to_string());
+        }
+        if let Some(app) = APP.get() {
+            if let Some(path) = language_file(app) {
+                if let Err(e) = std::fs::write(&path, language) {
+                    debug!("Could not save the draft language: {e}");
+                }
+            }
+            // A language new to this session: ask now whether a draft can run
+            // in it (locale support, on-device assets), so the answer is
+            // cached by the next recording instead of costing it the Live
+            // panel.
+            let _ = is_enabled(app);
+        }
+    }
+
     /// Invoked by the Swift bridge on the recognizer's queue with each partial
     /// or finalized span. Must not panic across the FFI boundary.
     extern "C" fn on_subtitle(text: *const c_char, is_final: bool) {
@@ -79,6 +138,17 @@ mod backend {
 
     pub fn init(app: &AppHandle) {
         let _ = APP.set(app.clone());
+        // Pick up the language of the last dictation before this launch. Only
+        // a plain language tag is accepted: the file is read back as a locale.
+        if let Some(saved) = language_file(app)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|saved| saved.trim().to_string())
+            .filter(|saved| is_language_tag(saved))
+        {
+            *LAST_LANGUAGE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(saved);
+        }
         // Availability is resolved asynchronously on the Swift side (locale
         // support, on-device assets). Ask once at startup so the answer is
         // already cached by the first recording instead of costing it the
@@ -87,11 +157,12 @@ mod backend {
     }
 
     /// Maps the app's transcription language setting to a locale string the
-    /// platform transcriber understands ("auto" defers to the system locale).
+    /// platform transcriber understands. On "auto" it is the language of the
+    /// previous dictation, and the system locale until there has been one.
     fn locale_for(app: &AppHandle) -> String {
         let lang = get_settings(app).selected_language;
-        if lang.trim().is_empty() {
-            "auto".to_string()
+        if lang.trim().is_empty() || lang == "auto" {
+            last_language().unwrap_or_else(|| "auto".to_string())
         } else {
             lang
         }
@@ -125,7 +196,9 @@ mod backend {
         if SESSION_ACTIVE.swap(true, Ordering::SeqCst) {
             unsafe { handy_live_stt_stop() };
         }
-        let locale = match CString::new(locale_for(app)) {
+        let language = locale_for(app);
+        crate::dictation_timing::note("preview_lang", &language);
+        let locale = match CString::new(language) {
             Ok(c) => c,
             Err(_) => {
                 SESSION_ACTIVE.store(false, Ordering::SeqCst);
@@ -177,6 +250,7 @@ mod backend {
     }
     pub fn feed(_samples: &[f32]) {}
     pub fn stop_session() {}
+    pub fn remember_language(_language: &str) {}
     pub fn take_preview() -> Option<super::PreviewLog> {
         None
     }
@@ -287,6 +361,27 @@ impl PreviewLog {
 #[cfg(test)]
 mod tests {
     use super::PreviewLog;
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_next_draft_runs_in_the_language_of_the_last_dictation() {
+        use super::backend::{is_language_tag, last_language};
+
+        assert!(is_language_tag("fr"));
+        assert!(is_language_tag("zh-Hant"));
+        assert!(!is_language_tag(""));
+        assert!(!is_language_tag("fr FR"));
+        assert!(!is_language_tag("../../etc/passwd"));
+        assert!(!is_language_tag("a-very-long-tag-indeed"));
+
+        super::remember_language("fr");
+        assert_eq!(last_language().as_deref(), Some("fr"));
+        // Anything that is not a language tag is ignored, never stored.
+        super::remember_language("not a tag");
+        assert_eq!(last_language().as_deref(), Some("fr"));
+        super::remember_language("en");
+        assert_eq!(last_language().as_deref(), Some("en"));
+    }
 
     #[test]
     fn the_draft_is_built_the_way_the_overlay_builds_it() {
