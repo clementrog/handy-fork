@@ -34,6 +34,7 @@ export const NOTCH_BARS = 5;
 const EAR_WIDTH = 46; // strip added on each side of the camera housing
 const WING_WIDTH = 46; // extra strip per side once the panel opens
 const TAB_WIDTH = 78; // screen without a housing: dot + bars
+const SEED_WIDTH = 28; // what that tab grows out of, and shrinks back to
 const PANEL_WIDTH = 368; // screen without a housing: live text / sentence
 const PROBLEM_MAX_WIDTH = 420;
 const LINE_HEIGHT = 21;
@@ -107,7 +108,9 @@ const NotchOverlay: React.FC<NotchOverlayProps> = ({
     ? geometry.notchWidth + 2 * (EAR_WIDTH + WING_WIDTH)
     : PANEL_WIDTH;
 
-  let width = hasHousing ? geometry.notchWidth : TAB_WIDTH;
+  // Closed: the housing itself, or a seed at the top edge that the tab grows
+  // out of in both directions at once.
+  let width = hasHousing ? geometry.notchWidth : SEED_WIDTH;
   let height = hasHousing ? top : 0;
   let radius = 10;
   if (isOpen) {
