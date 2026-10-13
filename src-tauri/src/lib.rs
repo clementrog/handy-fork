@@ -872,6 +872,11 @@ pub fn run(cli_args: CliArgs) {
     if !headless_mode {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             log::info!("single_instance handler fired with args: {:?}", args);
+            if let Some(pressed_at) = crate::cli::cli_value(&args, "--pressed-at")
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                dictation_timing::key_pressed_at(pressed_at);
+            }
             if args.iter().any(|a| a == "--toggle-transcription") {
                 signal_handle::send_transcription_input(app, "transcribe", "CLI", None);
             } else if args.iter().any(|a| a == "--toggle-post-process") {

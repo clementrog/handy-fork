@@ -115,6 +115,8 @@ struct ChatCompletionRequest {
     messages: Vec<ChatMessage>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
     #[serde(flatten)]
     reasoning: ReasoningParams,
@@ -388,6 +390,7 @@ pub async fn send_chat_completion_with_schema(
         model: model.to_string(),
         messages,
         stream: false,
+        max_tokens: None,
         response_format,
         reasoning,
     };
@@ -473,6 +476,58 @@ pub async fn send_chat_completion_with_schema(
         .choices
         .first()
         .and_then(|choice| choice.message.content.clone()))
+}
+
+/// Have the endpoint load `model` and read these messages now, generating a
+/// single token, so the real request that follows finds the model in memory
+/// and the prompt already read. The reply is discarded: a failure here only
+/// means the real request pays that cost itself.
+pub async fn warm_up(
+    provider: &PostProcessProvider,
+    api_key: String,
+    model: &str,
+    system_prompt: Option<String>,
+    user_content: String,
+) -> Result<(), String> {
+    let base_url = provider.base_url.trim_end_matches('/');
+    let url = format!("{}/chat/completions", base_url);
+    let client = create_client(provider, &api_key)?;
+
+    let mut messages = Vec::new();
+    if let Some(system) = system_prompt {
+        messages.push(ChatMessage {
+            role: "system".to_string(),
+            content: system,
+        });
+    }
+    messages.push(ChatMessage {
+        role: "user".to_string(),
+        content: user_content,
+    });
+
+    let request_body = ChatCompletionRequest {
+        model: model.to_string(),
+        messages,
+        stream: false,
+        max_tokens: Some(1),
+        response_format: None,
+        reasoning: ReasoningParams::default(),
+    };
+
+    let response = client
+        .post(&url)
+        .json(&request_body)
+        .send()
+        .await
+        .map_err(|e| report_reqwest_error("Warm-up request failed", &e))?;
+    let status = response.status();
+    // Drain the body so the connection closes cleanly.
+    let _ = response.bytes().await;
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("warm-up request returned status {status}"))
+    }
 }
 
 /// Fetch available models from an OpenAI-compatible API
@@ -586,6 +641,7 @@ mod tests {
                 content: "hi".to_string(),
             }],
             stream: false,
+            max_tokens: None,
             response_format: None,
             reasoning,
         };

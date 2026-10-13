@@ -580,11 +580,20 @@ impl AudioRecordingManager {
         );
     }
 
-    fn schedule_lazy_close(&self) {
+    /// Close the on-demand stream off the caller's thread, after `delay`.
+    ///
+    /// A zero delay is the plain "close after this recording" case: closing a
+    /// Bluetooth input takes tens of milliseconds, and the caller is holding
+    /// the captured samples the transcription is waiting for. A recording that
+    /// starts before the close runs bumps `close_generation` and keeps the
+    /// stream, exactly as it does for the lazy close.
+    fn schedule_close(&self, delay: Duration) {
         let gen = self.close_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let app = self.app_handle.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(STREAM_IDLE_TIMEOUT);
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
             let rm = app.state::<Arc<AudioRecordingManager>>();
             // Hold state lock across the check AND close to serialize against
             // try_start_recording, preventing a race where the stream is closed
@@ -595,10 +604,9 @@ impl AudioRecordingManager {
             {
                 // stop_microphone_stream does not acquire the state lock,
                 // so holding it here is safe (no deadlock).
-                info!(
-                    "Closing idle microphone stream after {:?}",
-                    STREAM_IDLE_TIMEOUT
-                );
+                if !delay.is_zero() {
+                    info!("Closing idle microphone stream after {:?}", delay);
+                }
                 rm.stop_microphone_stream();
             }
         });
@@ -1127,12 +1135,14 @@ impl AudioRecordingManager {
                 *self.is_recording.lock().unwrap() = false;
                 self.set_state(&mut self.state.lock().unwrap(), RecordingState::Idle);
 
-                // In on-demand mode, close the mic (lazily if the setting is enabled)
+                // In on-demand mode, close the mic (lazily if the setting is
+                // enabled). Never inline: the samples below are what the user
+                // is waiting on, the device teardown is not.
                 if matches!(*self.mode.lock().unwrap(), MicrophoneMode::OnDemand) {
                     if get_settings(&self.app_handle).lazy_stream_close {
-                        self.schedule_lazy_close();
+                        self.schedule_close(STREAM_IDLE_TIMEOUT);
                     } else {
-                        self.stop_microphone_stream();
+                        self.schedule_close(Duration::ZERO);
                     }
                 }
 
@@ -1186,7 +1196,7 @@ impl AudioRecordingManager {
                 // In on-demand mode, close the mic (lazily if the setting is enabled)
                 if matches!(*self.mode.lock().unwrap(), MicrophoneMode::OnDemand) {
                     if get_settings(&self.app_handle).lazy_stream_close {
-                        self.schedule_lazy_close();
+                        self.schedule_close(STREAM_IDLE_TIMEOUT);
                     } else {
                         self.stop_microphone_stream();
                     }

@@ -41,6 +41,37 @@ static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
 /// paste is still sleeping through its delays.
 static PASTING: Mutex<Option<Trace>> = Mutex::new(None);
 static TIMING_FILE: OnceLock<PathBuf> = OnceLock::new();
+/// The latest hotkey press reported by the relay script (milliseconds since
+/// the epoch), waiting for the start or stop it triggers.
+static KEY_PRESS: Mutex<Option<u128>> = Mutex::new(None);
+
+/// A press older than this is not the one behind the event being traced.
+const KEY_PRESS_MAX_AGE_MS: u128 = 2_000;
+
+fn epoch_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// The relay script reports when the hotkey was pressed.
+pub fn key_pressed_at(pressed_epoch_ms: u64) {
+    *KEY_PRESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pressed_epoch_ms as u128);
+}
+
+/// How long ago the reported press was, when it is recent enough to be the one
+/// behind the start or stop being traced now. Consumes the report either way.
+fn key_press_age() -> Option<u128> {
+    let pressed = KEY_PRESS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take()?;
+    let age = epoch_ms().checked_sub(pressed)?;
+    (age < KEY_PRESS_MAX_AGE_MS).then_some(age)
+}
 
 /// Past this size the timing file is cut back to its newest half at startup.
 const TIMING_FILE_MAX_BYTES: u64 = 2 * 1024 * 1024;
@@ -104,15 +135,27 @@ pub fn begin() {
     if let Some(previous) = guard.take() {
         log_line(&previous, "superseded");
     }
-    *guard = Some(Trace {
+    let mut trace = Trace {
         started: Instant::now(),
-        epoch_ms: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0),
+        epoch_ms: epoch_ms(),
         marks: Vec::new(),
         notes: Vec::new(),
-    });
+    };
+    if let Some(age) = key_press_age() {
+        trace.notes.push(("key_to_app_ms", age.to_string()));
+    }
+    *guard = Some(trace);
+}
+
+/// The user asked to stop: mark it, with the relay's delay when it is known.
+pub fn stop_requested() {
+    let age = key_press_age();
+    if let Some(trace) = slot(&TRACE).as_mut() {
+        trace.mark("stop");
+        if let Some(age) = age {
+            trace.notes.push(("stop_key_to_app_ms", age.to_string()));
+        }
+    }
 }
 
 /// Record a moment. Only the first occurrence of a name counts, so a mark can
@@ -121,6 +164,21 @@ pub fn begin() {
 pub fn mark(name: &'static str) {
     if let Some(trace) = slot(&TRACE).as_mut() {
         trace.mark(name);
+    }
+}
+
+/// Identifies the dictation being traced, for work that may outlive it.
+pub fn current() -> Option<u128> {
+    slot(&TRACE).as_ref().map(|trace| trace.epoch_ms)
+}
+
+/// Record a moment for the dictation `id` names, and only for that one: a
+/// background job that finishes late must not mark the next dictation.
+pub fn mark_for(id: Option<u128>, name: &'static str) {
+    if let Some(trace) = slot(&TRACE).as_mut() {
+        if Some(trace.epoch_ms) == id {
+            trace.mark(name);
+        }
     }
 }
 
@@ -250,6 +308,29 @@ mod tests {
         assert!(names(&TRACE).contains(&"b_only"));
         finish("cancelled");
         assert!(slot(&TRACE).is_none());
+
+        // A reported key press is attached to the start it triggers, once.
+        key_pressed_at(epoch_ms() as u64);
+        begin();
+        begin();
+        {
+            let guard = slot(&TRACE);
+            let open = guard.as_ref().expect("trace is open");
+            assert!(
+                open.notes.iter().all(|(k, _)| *k != "key_to_app_ms"),
+                "the second start had no press of its own"
+            );
+        }
+        // A stale report is dropped rather than attached to a later event.
+        key_pressed_at((epoch_ms() - 10_000) as u64);
+        stop_requested();
+        {
+            let guard = slot(&TRACE);
+            let open = guard.as_ref().expect("trace is open");
+            assert!(open.notes.iter().all(|(k, _)| *k != "stop_key_to_app_ms"));
+            assert_eq!(open.marks.iter().filter(|(n, _)| *n == "stop").count(), 1);
+        }
+        finish("cancelled");
 
         // Nothing is open: marks and notes are dropped, never panic.
         mark("late");

@@ -571,6 +571,12 @@ impl PostProcessOverrides {
         self.bound.lock().ok()?.take()
     }
 
+    /// The routing bound to the recording in flight, left in place for the
+    /// post-processing step that will consume it.
+    pub fn peek_bound(&self) -> Option<PostProcessOverride> {
+        self.bound.lock().ok()?.clone()
+    }
+
     /// Drop routing that will never be consumed, e.g. the recording it was
     /// bound to was cancelled or never began.
     pub fn clear(&self) {
@@ -1835,6 +1841,11 @@ mod tests {
         assert_eq!(overrides.take_bound(), None);
 
         overrides.bind(Some(route()));
+        assert_eq!(
+            overrides.peek_bound(),
+            Some(route()),
+            "looking at the routing must not consume it"
+        );
         assert_eq!(overrides.take_bound(), Some(route()));
         assert_eq!(
             overrides.take_bound(),

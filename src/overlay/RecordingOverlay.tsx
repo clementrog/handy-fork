@@ -128,6 +128,21 @@ const RecordingOverlay: React.FC = () => {
           setProblemKey(null);
         }
 
+        // Show the state at once, with the language and placement already
+        // known (both are read at startup and on every earlier show). Waiting
+        // for the two settings reads below held the overlay back on every key
+        // press, and let two quick state changes land out of order.
+        setState(overlayState);
+        if (overlayState === "streaming") {
+          setPhase("listening");
+          setWorkKind("transcribing");
+          setElapsed(0);
+          setSession((s) => s + 1); // remount the card fresh for this session
+        }
+        setIsVisible(true);
+
+        // Then pick up a language or placement changed in Settings since the
+        // last show.
         await syncLanguageFromSettings();
         // The Live panel flows downward from a top overlay and upward from a
         // bottom one; read the placement so the layout can flip to match.
@@ -139,14 +154,6 @@ const RecordingOverlay: React.FC = () => {
         } catch {
           // Keep the previous/default placement if settings can't be read.
         }
-        setState(overlayState);
-        if (overlayState === "streaming") {
-          setPhase("listening");
-          setWorkKind("transcribing");
-          setElapsed(0);
-          setSession((s) => s + 1); // remount the card fresh for this session
-        }
-        setIsVisible(true);
       });
 
       const unlistenHide = await listen("hide-overlay", () => {

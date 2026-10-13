@@ -596,6 +596,17 @@ impl TranscriptionCoordinator {
 
                     match cmd {
                         Command::Input(input) => {
+                            // While a rewrite is pending, the plain-transcription
+                            // input means "paste the transcript as it is". It
+                            // is used up here, so it is not also remembered as
+                            // the start of a new recording.
+                            if input.is_pressed
+                                && input.binding_id == "transcribe"
+                                && crate::actions::skip_rewrite_if_pending()
+                            {
+                                debug!("Plain-transcription input used to skip the rewrite");
+                                continue;
+                            }
                             if let Some(effect) = state.on_input(input, Instant::now()) {
                                 run_effect(&app, &mut state, effect);
                             }

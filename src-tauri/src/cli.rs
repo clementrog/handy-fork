@@ -34,6 +34,12 @@ pub struct CliArgs {
     #[arg(long)]
     pub debug: bool,
 
+    /// When the hotkey was pressed, in milliseconds since the Unix epoch, as
+    /// stamped by the script that relays it. Used only to add the relay's own
+    /// delay to the dictation timing line
+    #[arg(long, value_name = "EPOCH_MS", hide = true)]
+    pub pressed_at: Option<u64>,
+
     /// Transcribe this WAV (16 kHz mono) headlessly and exit. Runs the same
     /// batch transcription path as the app — no mic, no VAD, no download
     /// (the model must already be installed).

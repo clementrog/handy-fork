@@ -38,6 +38,48 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
+/// Where the post-processing rewrite of the dictation in flight stands. From
+/// the moment such a dictation stops until its text is handed to the paste,
+/// the user can ask for the transcript as it is instead of waiting.
+const REWRITE_IDLE: u8 = 0;
+const REWRITE_PENDING: u8 = 1;
+const REWRITE_SKIPPED: u8 = 2;
+static REWRITE: AtomicU8 = AtomicU8::new(REWRITE_IDLE);
+
+/// The plain-transcription input arrived. When a rewrite is pending, that is
+/// the user saying "paste what you have": the rewrite is abandoned (or never
+/// started) and the transcript is pasted unchanged. Returns whether the input
+/// was used that way.
+pub(crate) fn skip_rewrite_if_pending() -> bool {
+    REWRITE
+        .compare_exchange(
+            REWRITE_PENDING,
+            REWRITE_SKIPPED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+fn rewrite_skipped() -> bool {
+    REWRITE.load(Ordering::Acquire) == REWRITE_SKIPPED
+}
+
+/// Opens the window in which a rewrite can be skipped, and closes it when the
+/// pipeline task ends, whichever way it ends.
+struct RewriteWindow;
+impl RewriteWindow {
+    fn open() -> Self {
+        REWRITE.store(REWRITE_PENDING, Ordering::Release);
+        Self
+    }
+}
+impl Drop for RewriteWindow {
+    fn drop(&mut self) {
+        REWRITE.store(REWRITE_IDLE, Ordering::Release);
+    }
+}
+
 #[derive(Clone, serde::Serialize)]
 struct RecordingErrorEvent {
     error_type: String,
@@ -192,6 +234,94 @@ fn live_text_source(
     } else {
         LiveTextSource::None
     }
+}
+
+/// Whether a post-processing endpoint runs on this machine. Only those are
+/// warmed up: there the request is free, and a warm-up must never add a
+/// request to a remote or paid API.
+fn is_local_endpoint(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// While the user is still speaking, have a local post-processing server load
+/// the model and read the prompt this dictation is routed to. The request
+/// carries the prompt only, never audio or transcript, and nothing waits on
+/// it: when it has not finished by the time the dictation stops, the real
+/// request simply queues behind it and pays what is left of the cost.
+fn warm_up_post_processing(app: &AppHandle) {
+    let mut settings = get_settings(app);
+    if let Some(route) = app
+        .try_state::<crate::settings::PostProcessOverrides>()
+        .and_then(|overrides| overrides.peek_bound())
+    {
+        crate::settings::apply_post_process_override(&mut settings, &route);
+    }
+
+    let Some(provider) = settings.active_post_process_provider().cloned() else {
+        return;
+    };
+    if !is_local_endpoint(&provider.base_url) {
+        return;
+    }
+    let Some(model) = settings
+        .post_process_models
+        .get(&provider.id)
+        .filter(|model| !model.trim().is_empty())
+        .cloned()
+    else {
+        return;
+    };
+    let Some(prompt) = settings
+        .post_process_selected_prompt_id
+        .as_ref()
+        .and_then(|id| settings.post_process_prompts.iter().find(|p| &p.id == id))
+        .map(|p| p.prompt.clone())
+        .filter(|prompt| !prompt.trim().is_empty())
+    else {
+        return;
+    };
+    let api_key = settings
+        .post_process_api_keys
+        .get(&provider.id)
+        .cloned()
+        .unwrap_or_default();
+
+    // The same message shape as the real request, minus the transcript, so the
+    // server's prompt cache covers everything up to where the transcript goes.
+    let (system_prompt, user_content) = if provider.supports_structured_output {
+        (Some(build_system_prompt(&prompt)), String::new())
+    } else {
+        (None, prompt.replace("${output}", ""))
+    };
+
+    let dictation = crate::dictation_timing::current();
+    tauri::async_runtime::spawn(async move {
+        let started = Instant::now();
+        match crate::llm_client::warm_up(&provider, api_key, &model, system_prompt, user_content)
+            .await
+        {
+            Ok(()) => {
+                crate::dictation_timing::mark_for(dictation, "warmup_done");
+                debug!(
+                    "Post-processing warm-up for '{}' took {:?}",
+                    model,
+                    started.elapsed()
+                );
+            }
+            Err(e) => debug!("Post-processing warm-up did not complete: {}", e),
+        }
+    });
 }
 
 async fn post_process_transcription(settings: &AppSettings, transcription: &str) -> Option<String> {
@@ -692,6 +822,11 @@ impl ShortcutAction for TranscribeAction {
         match rm.try_start_recording(&binding_id, vad_policy) {
             Ok(readiness) => {
                 crate::dictation_timing::mark("mic_open");
+                // Only once the microphone is opening, so the warm-up can never
+                // sit ahead of capture.
+                if self.post_process {
+                    warm_up_post_processing(app);
+                }
                 debug!(
                     "Recording request accepted in {:?}; waiting for first microphone samples",
                     recording_start_time.elapsed()
@@ -844,7 +979,7 @@ impl ShortcutAction for TranscribeAction {
     }
 
     fn stop(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
-        crate::dictation_timing::mark("stop");
+        crate::dictation_timing::stop_requested();
         // Prevent a slow microphone from emitting a ready event or start chime
         // after the user has already requested stop.
         app.state::<Arc<AudioRecordingManager>>()
@@ -876,11 +1011,16 @@ impl ShortcutAction for TranscribeAction {
             show_transcribing_overlay(app);
         }
 
-        // Unmute before playing audio feedback so the stop sound is audible
-        rm.remove_mute();
-
-        // Play audio feedback for recording stop
-        play_feedback_sound(app, SoundType::Stop);
+        // Unmute, then play the stop sound (in that order, so the sound is
+        // audible), off this thread: restoring the system mute runs an
+        // AppleScript on macOS (about 100 ms), and nothing in the transcription
+        // below waits on it. The mute lock keeps a later apply/restore ordered.
+        let rm_for_unmute = Arc::clone(&rm);
+        let app_for_sound = app.clone();
+        std::thread::spawn(move || {
+            rm_for_unmute.remove_mute();
+            play_feedback_sound(&app_for_sound, SoundType::Stop);
+        });
 
         let binding_id = binding_id.to_string(); // Clone binding_id for the async task
         let post_process = self.post_process;
@@ -888,6 +1028,9 @@ impl ShortcutAction for TranscribeAction {
 
         tauri::async_runtime::spawn(async move {
             let mut finish_guard = FinishGuard::new(ah.clone());
+            // Declared after the finish guard, so it closes before the
+            // coordinator learns the pipeline is free for the next dictation.
+            let _rewrite_window = post_process.then(RewriteWindow::open);
             debug!(
                 "Starting async transcription task for binding: {}",
                 binding_id
@@ -1024,22 +1167,60 @@ impl ShortcutAction for TranscribeAction {
                                     show_processing_overlay(&ah);
                                 }
                             }
-                            let Some(processed) = complete_unless_cancelled(
-                                process_transcription_output(
-                                    &ah,
-                                    &transcription,
-                                    post_process,
-                                    OverrideScope::LiveDictation,
-                                ),
-                                || rm.was_cancelled_since(cancel_generation),
-                            )
-                            .await
-                            else {
-                                crate::dictation_timing::finish("cancelled");
-                                debug!("Transcription operation cancelled during output handling");
-                                utils::hide_recording_overlay(&ah);
-                                set_tray_state(&ah, TrayIconState::Idle);
-                                return;
+                            // Asked for before the rewrite began (while the
+                            // audio was being transcribed): do not start it.
+                            let outcome = if rewrite_skipped() {
+                                None
+                            } else {
+                                complete_unless_cancelled(
+                                    process_transcription_output(
+                                        &ah,
+                                        &transcription,
+                                        post_process,
+                                        OverrideScope::LiveDictation,
+                                    ),
+                                    || {
+                                        rm.was_cancelled_since(cancel_generation)
+                                            || rewrite_skipped()
+                                    },
+                                )
+                                .await
+                            };
+                            let rewrite_skipped = outcome.is_none() && rewrite_skipped();
+                            let processed = match outcome {
+                                Some(processed) => processed,
+                                None if rewrite_skipped
+                                    && !rm.was_cancelled_since(cancel_generation) =>
+                                {
+                                    // The user asked for the transcript as it
+                                    // is. The abandoned rewrite may not have
+                                    // consumed its routing yet.
+                                    debug!(
+                                        "Rewrite skipped on request; using the transcript as it is"
+                                    );
+                                    crate::dictation_timing::note("rewrite", "skipped");
+                                    if let Some(overrides) =
+                                        ah.try_state::<crate::settings::PostProcessOverrides>()
+                                    {
+                                        overrides.clear();
+                                    }
+                                    process_transcription_output(
+                                        &ah,
+                                        &transcription,
+                                        false,
+                                        OverrideScope::LiveDictation,
+                                    )
+                                    .await
+                                }
+                                None => {
+                                    crate::dictation_timing::finish("cancelled");
+                                    debug!(
+                                        "Transcription operation cancelled during output handling"
+                                    );
+                                    utils::hide_recording_overlay(&ah);
+                                    set_tray_state(&ah, TrayIconState::Idle);
+                                    return;
+                                }
                             };
 
                             if rm.was_cancelled_since(cancel_generation) {
@@ -1049,7 +1230,7 @@ impl ShortcutAction for TranscribeAction {
                                 return;
                             }
 
-                            if post_process {
+                            if post_process && !rewrite_skipped {
                                 crate::dictation_timing::mark("cleanup");
                             }
                             crate::dictation_timing::note(
@@ -1302,8 +1483,9 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 mod tests {
     use super::{
         complete_unless_cancelled, consumes_bound_routing, is_blank_transcription,
-        live_text_source, preview_prompt_name, should_use_streaming_overlay, strip_think_block,
-        AppSettings, LiveTextSource, OverrideScope,
+        is_local_endpoint, live_text_source, preview_prompt_name, rewrite_skipped,
+        should_use_streaming_overlay, skip_rewrite_if_pending, strip_think_block, AppSettings,
+        LiveTextSource, OverrideScope, RewriteWindow,
     };
     use crate::settings::OverlayStyle;
     use std::future;
@@ -1311,6 +1493,32 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn a_pending_rewrite_can_be_skipped_once_and_only_while_pending() {
+        assert!(!skip_rewrite_if_pending(), "nothing is pending");
+        {
+            let _window = RewriteWindow::open();
+            assert!(!rewrite_skipped());
+            assert!(skip_rewrite_if_pending());
+            assert!(rewrite_skipped());
+            assert!(!skip_rewrite_if_pending(), "a second press is not used up");
+        }
+        assert!(!rewrite_skipped(), "the window closes with the pipeline");
+        assert!(!skip_rewrite_if_pending());
+    }
+
+    #[test]
+    fn only_endpoints_on_this_machine_are_warmed_up() {
+        assert!(is_local_endpoint("http://localhost:8080/v1"));
+        assert!(is_local_endpoint("http://127.0.0.1:1234/v1"));
+        assert!(is_local_endpoint("http://[::1]:11434/v1"));
+        assert!(!is_local_endpoint("https://api.openai.com/v1"));
+        assert!(!is_local_endpoint("http://192.168.1.20:8080/v1"));
+        assert!(!is_local_endpoint("http://localhost.example.com/v1"));
+        assert!(!is_local_endpoint("apple-intelligence://local"));
+        assert!(!is_local_endpoint("not a url"));
+    }
 
     #[test]
     fn blank_transcription_is_detected() {
