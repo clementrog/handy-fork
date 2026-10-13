@@ -8,7 +8,7 @@ import Foundation
 // reports itself as unavailable, leaving normal dictation untouched.
 
 @_cdecl("handy_live_stt_available")
-public func handy_live_stt_available(_ locale: UnsafePointer<CChar>?) -> Bool {
+public func handy_live_stt_available(_ locale: UnsafePointer<CChar>?, _ allowDownload: Bool) -> Bool {
     return false
 }
 

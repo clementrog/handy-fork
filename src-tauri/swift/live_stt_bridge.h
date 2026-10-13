@@ -19,8 +19,10 @@ extern "C" {
 // during the call. `is_final` is true once the engine has finalized that span.
 typedef void (*HandyLiveSubtitleCallback)(const char *text, bool is_final);
 
-// Returns true when an on-device live transcriber is usable on this OS build.
-bool handy_live_stt_available(const char *locale);
+// Returns true when an on-device live transcriber is usable on this OS build
+// for `locale`. Missing on-device assets are fetched in the background only
+// when `allow_download` is true; otherwise the locale stays unavailable.
+bool handy_live_stt_available(const char *locale, bool allow_download);
 
 // Starts a live transcription session for `locale` (e.g. "en-US", "fr-FR", or
 // "auto"/NULL for the current system locale). Returns true if a session was

@@ -23,13 +23,17 @@ private func logLive(_ message: String) {
 /// The on-device recogniser a draft runs on.
 ///
 /// The dictation recogniser comes first because it is the responsive one. On
-/// the user's own recordings, replayed at real speed, a word showed a median
-/// of 0.4 s after it was spoken (8 in 10 within half a second). SpeechTranscriber
-/// needed 0.6 s with `fastResults`, and several seconds without it: it then
-/// reports in bursts seconds apart, which is how the draft used to run.
-/// SpeechTranscriber stays as the fallback for locales the dictation
-/// recogniser does not cover. Draft only: the pasted text never comes from
-/// either.
+/// recordings of real dictations replayed at real speed (7 clips per cell), a
+/// word showed a median of 0.40 s after it was spoken in French and 0.48 s in
+/// English (80 % and 56 % of words within half a second). SpeechTranscriber
+/// needed 0.59 s and 0.71 s with `fastResults`, and 6.3 s and 2.5 s without
+/// it: it then reports in bursts seconds apart, which is how the draft used
+/// to run. The price is accuracy of the draft: against Whisper on the same
+/// clips the dictation recogniser agreed on 0.88 (French) and 0.84 (English)
+/// of the words, SpeechTranscriber with `fastResults` on 0.94 and 0.90. To
+/// prefer the more accurate draft, swap the two branches of `make`.
+/// SpeechTranscriber also covers locales the dictation recogniser lacks.
+/// Draft only: the pasted text never comes from either.
 @available(macOS 26.0, *)
 private enum DraftRecogniser {
     case dictation(DictationTranscriber)
@@ -458,7 +462,7 @@ private var readinessCache: [String: Bool] = [:]
 private var readinessProbes: Set<String> = []
 
 @available(macOS 26.0, *)
-private func probeReadiness(_ requested: Locale) {
+private func probeReadiness(_ requested: Locale, allowDownload: Bool) {
     let key = requested.identifier
     readinessLock.lock()
     let alreadyProbing = readinessProbes.contains(key)
@@ -475,14 +479,27 @@ private func probeReadiness(_ requested: Locale) {
                 // Installing can take a while on a metered or slow link, which
                 // is exactly why this runs in the background: drafts stay
                 // unavailable until it lands, then switch on by themselves.
+                var installed = true
                 if let request = try await AssetInventory.assetInstallationRequest(
                     supporting: [recogniser.module]
                 ) {
-                    logLive("installing on-device assets for \(locale.identifier(.bcp47))")
-                    try await request.downloadAndInstall()
+                    if allowDownload {
+                        logLive("installing on-device assets for \(locale.identifier(.bcp47))")
+                        try await request.downloadAndInstall()
+                    } else {
+                        // The caller is not sure this language is one the
+                        // user speaks (the model heard it once), so nothing
+                        // is fetched for it: no draft until it is confirmed.
+                        installed = false
+                        logLive(
+                            "on-device assets for \(locale.identifier(.bcp47)) are not installed; "
+                                + "not downloading them for a language heard once")
+                    }
                 }
-                ready = true
-                logLive("draft subtitles ready for \(locale.identifier(.bcp47))")
+                if installed {
+                    ready = true
+                    logLive("draft subtitles ready for \(locale.identifier(.bcp47))")
+                }
             } else {
                 logLive(
                     "no supported locale for \(requested.identifier); draft subtitles unavailable")
@@ -498,7 +515,7 @@ private func probeReadiness(_ requested: Locale) {
 }
 
 @_cdecl("handy_live_stt_available")
-public func handy_live_stt_available(_ locale: UnsafePointer<CChar>?) -> Bool {
+public func handy_live_stt_available(_ locale: UnsafePointer<CChar>?, _ allowDownload: Bool) -> Bool {
     guard #available(macOS 26.0, *) else { return false }
 
     let requested = resolveLocale(locale)
@@ -510,7 +527,7 @@ public func handy_live_stt_available(_ locale: UnsafePointer<CChar>?) -> Bool {
     // Unknown, or known-unready: (re)probe, since assets may have landed since
     // the last answer, and report unavailable for now so the caller falls back
     // instead of opening a Live panel that would stay blank.
-    probeReadiness(requested)
+    probeReadiness(requested, allowDownload: allowDownload)
     return false
 }
 
