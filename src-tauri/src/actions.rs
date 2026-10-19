@@ -17,11 +17,11 @@ use crate::utils::{
 };
 use crate::TranscriptionCoordinator;
 use ferrous_opencc::{config::BuiltinConfig, OpenCC};
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::Manager;
@@ -40,21 +40,39 @@ const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Where the post-processing rewrite of the dictation in flight stands. From
 /// the moment such a dictation stops until its text is handed to the paste,
-/// the user can ask for the transcript as it is instead of waiting.
+/// the user can ask for the transcript as it is instead of waiting, and a
+/// server too cold to wait for is given up on the same way.
 const REWRITE_IDLE: u8 = 0;
 const REWRITE_PENDING: u8 = 1;
 const REWRITE_SKIPPED: u8 = 2;
+const REWRITE_GAVE_UP: u8 = 3;
 static REWRITE: AtomicU8 = AtomicU8::new(REWRITE_IDLE);
 
 /// The plain-transcription input arrived. When a rewrite is pending, that is
 /// the user saying "paste what you have": the rewrite is abandoned (or never
 /// started) and the transcript is pasted unchanged. Returns whether the input
-/// was used that way.
+/// was used that way. Once the rewrite has been given up on, the transcript is
+/// already on its way, so the input is used up too rather than starting a
+/// recording.
 pub(crate) fn skip_rewrite_if_pending() -> bool {
+    match REWRITE.compare_exchange(
+        REWRITE_PENDING,
+        REWRITE_SKIPPED,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => true,
+        Err(state) => state == REWRITE_GAVE_UP,
+    }
+}
+
+/// Abandon a pending rewrite because the server is too cold to wait for.
+/// Returns whether this call did it.
+fn give_up_rewrite_if_pending() -> bool {
     REWRITE
         .compare_exchange(
             REWRITE_PENDING,
-            REWRITE_SKIPPED,
+            REWRITE_GAVE_UP,
             Ordering::AcqRel,
             Ordering::Acquire,
         )
@@ -62,7 +80,36 @@ pub(crate) fn skip_rewrite_if_pending() -> bool {
 }
 
 fn rewrite_skipped() -> bool {
-    REWRITE.load(Ordering::Acquire) == REWRITE_SKIPPED
+    matches!(
+        REWRITE.load(Ordering::Acquire),
+        REWRITE_SKIPPED | REWRITE_GAVE_UP
+    )
+}
+
+fn rewrite_given_up() -> bool {
+    REWRITE.load(Ordering::Acquire) == REWRITE_GAVE_UP
+}
+
+/// How long after the stop a rewrite may wait on a local server that has not
+/// yet answered the dictation's warm-up. Such a server is starting cold (after
+/// a model swap or days idle that took a minute once), so past this the
+/// transcript is used as it is, as the fast key would. A server that has
+/// answered its warm-up is warm, and its rewrite keeps all the time it needs.
+const COLD_SERVER_WAIT: Duration = Duration::from_secs(5);
+
+/// Warm-ups are numbered from 1. `WARM_UP_SENT` holds the number of the one
+/// sent for the latest dictation, or 0 when none was; `WARM_UP_ANSWERED` the
+/// highest number the server answered, whatever the status. A refused or
+/// broken connection is no answer: the server may be (re)starting.
+static WARM_UP_COUNT: AtomicU64 = AtomicU64::new(0);
+static WARM_UP_SENT: AtomicU64 = AtomicU64::new(0);
+static WARM_UP_ANSWERED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a rewrite has waited long enough on a server that has not answered
+/// warm-up `warm_up` (0: none was sent). A later warm-up answered counts too:
+/// the server has answered since.
+fn server_still_cold(since_stop: Duration, warm_up: u64, answered: u64) -> bool {
+    since_stop >= COLD_SERVER_WAIT && answered < warm_up
 }
 
 /// Opens the window in which a rewrite can be skipped, and closes it when the
@@ -254,12 +301,9 @@ fn is_local_endpoint(base_url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// While the user is still speaking, have a local post-processing server load
-/// the model and read the prompt this dictation is routed to. The request
-/// carries the prompt only, never audio or transcript, and nothing waits on
-/// it: when it has not finished by the time the dictation stops, the real
-/// request simply queues behind it and pays what is left of the cost.
-fn warm_up_post_processing(app: &AppHandle) {
+/// The settings this dictation's rewrite will run with: the persisted ones
+/// with the routing bound to the recording applied, without consuming it.
+fn settings_with_bound_routing(app: &AppHandle) -> AppSettings {
     let mut settings = get_settings(app);
     if let Some(route) = app
         .try_state::<crate::settings::PostProcessOverrides>()
@@ -267,6 +311,18 @@ fn warm_up_post_processing(app: &AppHandle) {
     {
         crate::settings::apply_post_process_override(&mut settings, &route);
     }
+    settings
+}
+
+/// While the user is still speaking, have a local post-processing server load
+/// the model and read the prompt this dictation is routed to. The request
+/// carries the prompt only, never audio or transcript, and nothing waits on
+/// it: when it has not finished by the time the dictation stops, the real
+/// request simply queues behind it and pays what is left of the cost, up to
+/// `COLD_SERVER_WAIT`.
+fn warm_up_post_processing(app: &AppHandle) {
+    WARM_UP_SENT.store(0, Ordering::Release);
+    let settings = settings_with_bound_routing(app);
 
     let Some(provider) = settings.active_post_process_provider().cloned() else {
         return;
@@ -306,12 +362,18 @@ fn warm_up_post_processing(app: &AppHandle) {
     };
 
     let dictation = crate::dictation_timing::current();
+    let warm_up = WARM_UP_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
+    WARM_UP_SENT.store(warm_up, Ordering::Release);
     tauri::async_runtime::spawn(async move {
         let started = Instant::now();
-        match crate::llm_client::warm_up(&provider, api_key, &model, system_prompt, user_content)
-            .await
-        {
-            Ok(()) => {
+        let result =
+            crate::llm_client::warm_up(&provider, api_key, &model, system_prompt, user_content)
+                .await;
+        if result.is_ok() {
+            WARM_UP_ANSWERED.fetch_max(warm_up, Ordering::AcqRel);
+        }
+        match result {
+            Ok(status) if status.is_success() => {
                 crate::dictation_timing::mark_for(dictation, "warmup_done");
                 debug!(
                     "Post-processing warm-up for '{}' took {:?}",
@@ -319,6 +381,7 @@ fn warm_up_post_processing(app: &AppHandle) {
                     started.elapsed()
                 );
             }
+            Ok(status) => debug!("Post-processing warm-up answered with status {}", status),
             Err(e) => debug!("Post-processing warm-up did not complete: {}", e),
         }
     });
@@ -1031,6 +1094,7 @@ impl ShortcutAction for TranscribeAction {
             // Declared after the finish guard, so it closes before the
             // coordinator learns the pipeline is free for the next dictation.
             let _rewrite_window = post_process.then(RewriteWindow::open);
+            let warm_up = WARM_UP_SENT.load(Ordering::Acquire);
             debug!(
                 "Starting async transcription task for binding: {}",
                 binding_id
@@ -1167,6 +1231,14 @@ impl ShortcutAction for TranscribeAction {
                                     show_processing_overlay(&ah);
                                 }
                             }
+                            // Read before the rewrite consumes the routing: a
+                            // prompt reviewed before pasting still is when its
+                            // server was too cold to wait for.
+                            let preview_if_given_up = post_process
+                                .then(|| {
+                                    preview_prompt_name(&settings_with_bound_routing(&ah), true)
+                                })
+                                .flatten();
                             // Asked for before the rewrite began (while the
                             // audio was being transcribed): do not start it.
                             let outcome = if rewrite_skipped() {
@@ -1180,8 +1252,16 @@ impl ShortcutAction for TranscribeAction {
                                         OverrideScope::LiveDictation,
                                     ),
                                     || {
-                                        rm.was_cancelled_since(cancel_generation)
+                                        if rm.was_cancelled_since(cancel_generation)
                                             || rewrite_skipped()
+                                        {
+                                            return true;
+                                        }
+                                        server_still_cold(
+                                            stop_recording_time.elapsed(),
+                                            warm_up,
+                                            WARM_UP_ANSWERED.load(Ordering::Acquire),
+                                        ) && give_up_rewrite_if_pending()
                                     },
                                 )
                                 .await
@@ -1193,24 +1273,38 @@ impl ShortcutAction for TranscribeAction {
                                     && !rm.was_cancelled_since(cancel_generation) =>
                                 {
                                     // The user asked for the transcript as it
-                                    // is. The abandoned rewrite may not have
+                                    // is, or the server was too cold to wait
+                                    // for. The abandoned rewrite may not have
                                     // consumed its routing yet.
-                                    debug!(
-                                        "Rewrite skipped on request; using the transcript as it is"
-                                    );
-                                    crate::dictation_timing::note("rewrite", "skipped");
+                                    let given_up = rewrite_given_up();
+                                    if given_up {
+                                        info!(
+                                            "Post-processing server had not answered its warm-up {:?} after stop; using the transcript as it is",
+                                            COLD_SERVER_WAIT
+                                        );
+                                        crate::dictation_timing::note("rewrite", "cold_server");
+                                    } else {
+                                        debug!(
+                                            "Rewrite skipped on request; using the transcript as it is"
+                                        );
+                                        crate::dictation_timing::note("rewrite", "skipped");
+                                    }
                                     if let Some(overrides) =
                                         ah.try_state::<crate::settings::PostProcessOverrides>()
                                     {
                                         overrides.clear();
                                     }
-                                    process_transcription_output(
+                                    let mut processed = process_transcription_output(
                                         &ah,
                                         &transcription,
                                         false,
                                         OverrideScope::LiveDictation,
                                     )
-                                    .await
+                                    .await;
+                                    if given_up {
+                                        processed.preview_label = preview_if_given_up;
+                                    }
+                                    processed
                                 }
                                 None => {
                                     crate::dictation_timing::finish("cancelled");
@@ -1482,10 +1576,11 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_unless_cancelled, consumes_bound_routing, is_blank_transcription,
-        is_local_endpoint, live_text_source, preview_prompt_name, rewrite_skipped,
-        should_use_streaming_overlay, skip_rewrite_if_pending, strip_think_block, AppSettings,
-        LiveTextSource, OverrideScope, RewriteWindow,
+        complete_unless_cancelled, consumes_bound_routing, give_up_rewrite_if_pending,
+        is_blank_transcription, is_local_endpoint, live_text_source, preview_prompt_name,
+        rewrite_given_up, rewrite_skipped, server_still_cold, should_use_streaming_overlay,
+        skip_rewrite_if_pending, strip_think_block, AppSettings, LiveTextSource, OverrideScope,
+        RewriteWindow, COLD_SERVER_WAIT,
     };
     use crate::settings::OverlayStyle;
     use std::future;
@@ -1506,6 +1601,38 @@ mod tests {
         }
         assert!(!rewrite_skipped(), "the window closes with the pipeline");
         assert!(!skip_rewrite_if_pending());
+
+        // Shares the one rewrite state, so it runs in this test, not alongside.
+        assert!(!give_up_rewrite_if_pending(), "nothing is pending");
+        {
+            let _window = RewriteWindow::open();
+            assert!(give_up_rewrite_if_pending());
+            assert!(rewrite_skipped() && rewrite_given_up());
+            assert!(!give_up_rewrite_if_pending(), "only once");
+            assert!(
+                skip_rewrite_if_pending(),
+                "a press asking for the transcript is used up, not a new recording"
+            );
+            assert!(rewrite_given_up(), "and the reason is kept");
+        }
+        assert!(!rewrite_skipped() && !rewrite_given_up());
+        assert!(!skip_rewrite_if_pending());
+    }
+
+    #[test]
+    fn only_a_server_still_on_its_warm_up_is_given_up_on_and_only_after_the_wait() {
+        let before = COLD_SERVER_WAIT - Duration::from_millis(1);
+        assert!(!server_still_cold(before, 3, 2), "still within the wait");
+        assert!(server_still_cold(COLD_SERVER_WAIT, 3, 2));
+        assert!(!server_still_cold(COLD_SERVER_WAIT, 3, 3), "it answered");
+        assert!(
+            !server_still_cold(COLD_SERVER_WAIT, 3, 4),
+            "a later warm-up answered"
+        );
+        assert!(
+            !server_still_cold(Duration::from_secs(600), 0, 0),
+            "no warm-up was sent, as for a remote endpoint"
+        );
     }
 
     #[test]

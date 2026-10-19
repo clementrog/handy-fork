@@ -481,14 +481,15 @@ pub async fn send_chat_completion_with_schema(
 /// Have the endpoint load `model` and read these messages now, generating a
 /// single token, so the real request that follows finds the model in memory
 /// and the prompt already read. The reply is discarded: a failure here only
-/// means the real request pays that cost itself.
+/// means the real request pays that cost itself. Returns the status the
+/// endpoint answered with, or an error when it did not answer at all.
 pub async fn warm_up(
     provider: &PostProcessProvider,
     api_key: String,
     model: &str,
     system_prompt: Option<String>,
     user_content: String,
-) -> Result<(), String> {
+) -> Result<reqwest::StatusCode, String> {
     let base_url = provider.base_url.trim_end_matches('/');
     let url = format!("{}/chat/completions", base_url);
     let client = create_client(provider, &api_key)?;
@@ -523,11 +524,7 @@ pub async fn warm_up(
     let status = response.status();
     // Drain the body so the connection closes cleanly.
     let _ = response.bytes().await;
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(format!("warm-up request returned status {status}"))
-    }
+    Ok(status)
 }
 
 /// Fetch available models from an OpenAI-compatible API
