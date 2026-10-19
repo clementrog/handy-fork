@@ -1098,7 +1098,13 @@ export type LLMPrompt = { id: string; name: string; prompt: string;
 /**
  * Open the editable preview window instead of auto-pasting the result.
  */
-preview_before_paste?: boolean }
+preview_before_paste?: boolean;
+/**
+ * Words and phrases this prompt is there to fix. When set, a dictation
+ * that contains none of them, and no word said twice in a row, is used as
+ * transcribed without asking the model. Empty: the prompt always runs.
+ */
+rewrite_triggers?: string[] }
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error"
 export type ModelInfo = { id: string; name: string; description: string; filename: string; source: ModelSource; size_mb: number; is_downloaded: boolean; is_downloading: boolean; partial_size: number; is_directory: boolean; engine_type: EngineType; accuracy_score: number; speed_score: number; supports_translation: boolean; is_recommended: boolean; supported_languages: string[]; supports_language_selection: boolean; is_custom: boolean; supports_streaming: boolean; supports_language_detection: boolean }
 export type ModelLoadStatus = { is_loaded: boolean; current_model: string | null }

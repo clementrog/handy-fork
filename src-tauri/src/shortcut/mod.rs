@@ -1295,6 +1295,7 @@ pub fn add_post_process_prompt(
         name,
         prompt,
         preview_before_paste: false,
+        rewrite_triggers: Vec::new(),
     };
 
     settings.post_process_prompts.push(new_prompt.clone());

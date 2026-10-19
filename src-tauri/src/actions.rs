@@ -218,6 +218,37 @@ fn is_blank_transcription(transcription: &str) -> bool {
     transcription.trim().is_empty()
 }
 
+/// Whether `transcript` holds something a prompt with these `triggers` is set
+/// to fix: one of them (whole words, any case), or a word said twice in a row.
+/// A prompt without triggers always has work to do.
+fn rewrite_needed(transcript: &str, triggers: &[String]) -> bool {
+    if triggers.is_empty() {
+        return true;
+    }
+    let words = words_of(transcript);
+    if words.windows(2).any(|pair| pair[0] == pair[1]) {
+        return true;
+    }
+    triggers.iter().any(|trigger| {
+        let phrase = words_of(trigger);
+        !phrase.is_empty()
+            && words
+                .windows(phrase.len())
+                .any(|run| run == phrase.as_slice())
+    })
+}
+
+/// Lowercase words, keeping apostrophes and hyphens inside them, so "Point,"
+/// matches "point" and "d’accord" matches "d'accord", but "genre" does not
+/// match "sous-genre".
+fn words_of(text: &str) -> Vec<String> {
+    let joiner = |c: char| matches!(c, '\'' | '’' | '-');
+    text.split(|c: char| !(c.is_alphanumeric() || joiner(c)))
+        .map(|word| word.trim_matches(joiner).replace('’', "'").to_lowercase())
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
 async fn complete_unless_cancelled<F, C>(operation: F, is_cancelled: C) -> Option<F::Output>
 where
     F: Future,
@@ -758,7 +789,19 @@ pub(crate) async fn process_transcription_output(
     }
 
     if post_process {
-        if let Some(processed_text) = post_process_transcription(&settings, &final_text).await {
+        let triggers = settings
+            .post_process_selected_prompt_id
+            .as_ref()
+            .and_then(|id| settings.post_process_prompts.iter().find(|p| &p.id == id))
+            .map(|p| p.rewrite_triggers.as_slice())
+            .unwrap_or_default();
+        // A history retry is an explicit request for the model: never skipped.
+        if scope == OverrideScope::LiveDictation && !rewrite_needed(&final_text, triggers) {
+            debug!("Nothing in the transcript for the prompt to fix; using it as it is");
+            crate::dictation_timing::note("rewrite", "not_needed");
+        } else if let Some(processed_text) =
+            post_process_transcription(&settings, &final_text).await
+        {
             post_processed_text = Some(processed_text.clone());
             final_text = processed_text;
 
@@ -1578,9 +1621,9 @@ mod tests {
     use super::{
         complete_unless_cancelled, consumes_bound_routing, give_up_rewrite_if_pending,
         is_blank_transcription, is_local_endpoint, live_text_source, preview_prompt_name,
-        rewrite_given_up, rewrite_skipped, server_still_cold, should_use_streaming_overlay,
-        skip_rewrite_if_pending, strip_think_block, AppSettings, LiveTextSource, OverrideScope,
-        RewriteWindow, COLD_SERVER_WAIT,
+        rewrite_given_up, rewrite_needed, rewrite_skipped, server_still_cold,
+        should_use_streaming_overlay, skip_rewrite_if_pending, strip_think_block, AppSettings,
+        LiveTextSource, OverrideScope, RewriteWindow, COLD_SERVER_WAIT,
     };
     use crate::settings::OverlayStyle;
     use std::future;
@@ -1633,6 +1676,39 @@ mod tests {
             !server_still_cold(Duration::from_secs(600), 0, 0),
             "no warm-up was sent, as for a remote endpoint"
         );
+    }
+
+    #[test]
+    fn a_rewrite_is_needed_only_when_a_trigger_or_a_repeat_is_there() {
+        let triggers: Vec<String> = [
+            "du coup",
+            "scratch that",
+            "point",
+            "point d'interrogation",
+            "non",
+            "like",
+        ]
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+        assert!(
+            rewrite_needed("Anything at all.", &[]),
+            "no triggers: always runs"
+        );
+        assert!(!rewrite_needed(
+            "Est-ce que tu peux regarder le PR sur Handy avant ce soir ?",
+            &triggers
+        ));
+        assert!(rewrite_needed("Alors, Du Coup, j'ai testé.", &triggers));
+        assert!(rewrite_needed("ok wait scratch that, send it", &triggers));
+        assert!(rewrite_needed("C'est fini point.", &triggers));
+        assert!(rewrite_needed("Tu viens point d’interrogation", &triggers));
+        assert!(rewrite_needed("je je voulais dire", &triggers), "a stutter");
+        assert!(
+            !rewrite_needed("Likely anonyme, sous-pointé.", &triggers),
+            "only whole words"
+        );
+        assert!(!rewrite_needed("", &triggers));
     }
 
     #[test]
@@ -1781,12 +1857,14 @@ mod tests {
                 name: "Structured output".into(),
                 prompt: "p".into(),
                 preview_before_paste: preview,
+                rewrite_triggers: Vec::new(),
             },
             crate::settings::LLMPrompt {
                 id: "cleanup".into(),
                 name: "Cleanup".into(),
                 prompt: "p".into(),
                 preview_before_paste: false,
+                rewrite_triggers: Vec::new(),
             },
         ];
         settings.post_process_selected_prompt_id = Some("structured".into());
