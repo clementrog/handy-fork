@@ -22,17 +22,19 @@ private func logLive(_ message: String) {
 
 /// The on-device recogniser a draft runs on.
 ///
-/// The dictation recogniser comes first because it is the responsive one. On
-/// recordings of real dictations replayed at real speed (8 clips per cell), a
-/// word showed a median of 0.40 s after it was spoken in French and 0.48 s in
-/// English (80 % and 56 % of words within half a second). SpeechTranscriber
-/// needed 0.59 s and 0.71 s with `fastResults`, and 6.3 s and 2.5 s without
-/// it: it then reports in bursts seconds apart, which is how the draft used
-/// to run. The price is accuracy of the draft: against Whisper on the same
-/// clips the dictation recogniser agreed on 0.88 (French) and 0.84 (English)
-/// of the words, SpeechTranscriber with `fastResults` on 0.94 and 0.90. To
-/// prefer the more accurate draft, swap the two branches of `make`.
-/// SpeechTranscriber also covers locales the dictation recogniser lacks.
+/// SpeechTranscriber with `fastResults` comes first because its draft is the
+/// steadiest and the one closest to the pasted text. Replaying 13 saved
+/// dictations at real speed (7 French on AirPods, 6 English), the draft on
+/// screen at stop held 0.92 of Whisper's words against 0.86 for the
+/// dictation recogniser, and 0.92 of the words it showed agreed with
+/// Whisper's against 0.87. The dictation recogniser rewrote the end of the
+/// line 366 times over those clips (133 in one), SpeechTranscriber 19; those
+/// rewrites are what made the draft look unreliable. The price is lag: on the
+/// 13 Oct measurement a word showed a median of 0.59 s after it was spoken in
+/// French and 0.71 s in English, against 0.40 s and 0.48 s. Without
+/// `fastResults` SpeechTranscriber reports in bursts seconds apart. To prefer
+/// the faster draft, swap the two branches of `make`. The dictation
+/// recogniser also covers locales SpeechTranscriber lacks.
 /// Draft only: the pasted text never comes from either.
 @available(macOS 26.0, *)
 private enum DraftRecogniser {
@@ -55,6 +57,17 @@ private enum DraftRecogniser {
 
     static func make(for requested: Locale) async -> (recogniser: DraftRecogniser, locale: Locale)? {
         if let locale = LiveSTTSession.matchedLocale(
+            for: requested, in: await SpeechTranscriber.supportedLocales)
+        {
+            let transcriber = SpeechTranscriber(
+                locale: locale,
+                transcriptionOptions: [],
+                reportingOptions: [.volatileResults, .fastResults],
+                attributeOptions: []
+            )
+            return (.speech(transcriber), locale)
+        }
+        if let locale = LiveSTTSession.matchedLocale(
             for: requested, in: await DictationTranscriber.supportedLocales)
         {
             let transcriber = DictationTranscriber(
@@ -65,17 +78,6 @@ private enum DraftRecogniser {
                 attributeOptions: []
             )
             return (.dictation(transcriber), locale)
-        }
-        if let locale = LiveSTTSession.matchedLocale(
-            for: requested, in: await SpeechTranscriber.supportedLocales)
-        {
-            let transcriber = SpeechTranscriber(
-                locale: locale,
-                transcriptionOptions: [],
-                reportingOptions: [.volatileResults, .fastResults],
-                attributeOptions: []
-            )
-            return (.speech(transcriber), locale)
         }
         return nil
     }
