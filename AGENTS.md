@@ -226,9 +226,11 @@ Notes for agents working on Clément's fork. Upstream's sections above stay as t
 - Remotes: `origin` is upstream cjpais/Handy, never push there; `myfork` is his fork
 - Build with `HANDY_NO_APPLE_INTELLIGENCE=1 CMAKE_POLICY_VERSION_MINIMUM=3.5 bun run tauri build`, then run `bash scripts/setup-local-signing.sh` before launching. `paste_method` must stay `ctrl_v`
 - Keep the installed app and any fork binary on the same settings schema. An older app silently resets `settings_store.json` (prompts, dictionary, provider) after a newer build migrated it
+- Quit Handy before editing `~/Library/Application Support/com.pais.handy/settings_store.json`: it flushes settings on exit and can overwrite the edit
 - Never use the `handy_keys` keyboard backend: its session-wide event tap froze every key and click on the Mac. Use `tauri`. The setting is nested: `settings.keyboard_implementation`
 - His lid is always closed, so the built-in microphone gives only zeros. A silent recording is not a lost permission: never run `tccutil reset` on that alone. Check the default input and `ioreg -r -k AppleClamshellState` first
 - Before a test recording, check whether a call, a game or music uses the microphone or the speakers: recording mutes his sound (`mute_while_recording`). Keep start-only tests under half a second. A full dictation writes a history row and reaches the voice corpus
 - Test on his real voice without him: `/Users/clement/projects/voice-corpus/raw/{fr,en}/` with `handy --transcribe-file <wav> --json`. Timings are in `~/Library/Logs/com.pais.handy/timing.log`
 - An older app build rejects `--pressed-at` and the `"notch"` overlay value. Before rolling the app back, put back `~/handy-modes`, `~/.hammerspoon/init.lua` and `overlay_position`
 - The Handy log is not reset on launch: never baseline a log watcher on a count of 0
+- Capture only the panel window when taking a screenshot: the rest of his screen holds unrelated work
