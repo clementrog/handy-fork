@@ -511,6 +511,15 @@ async fn rewrite_with_anthropic(
     }
 }
 
+const MODE1_CLEANUP_PROMPT_ID: &str = "mode1_cleanup";
+
+/// Mode 1 only removes fillers and fixes punctuation, so its output is never
+/// much longer than the input. A longer one means the model appended notes
+/// ("Fixes applied: ...") that must not be pasted.
+fn cleanup_added_commentary(transcript: &str, output: &str) -> bool {
+    output.chars().count() > transcript.chars().count() * 5 / 4 + 40
+}
+
 async fn post_process_transcription(settings: &AppSettings, transcription: &str) -> Option<String> {
     if is_blank_transcription(transcription) {
         debug!("Post-processing skipped because the transcription is empty");
@@ -719,6 +728,16 @@ async fn post_process_transcription(settings: &AppSettings, transcription: &str)
     {
         Ok(Some(content)) => {
             let content = strip_invisible_chars(strip_think_block(&content));
+            if selected_prompt_id == MODE1_CLEANUP_PROMPT_ID
+                && cleanup_added_commentary(transcription, &content)
+            {
+                warn!(
+                    "Cleanup output is {} chars for a {} char transcript; the model added commentary. Using the transcript.",
+                    content.len(),
+                    transcription.len()
+                );
+                return None;
+            }
             debug!(
                 "LLM post-processing succeeded for provider '{}'. Output length: {} chars",
                 provider.id,
@@ -1716,9 +1735,9 @@ pub static ACTION_MAP: Lazy<HashMap<String, Arc<dyn ShortcutAction>>> = Lazy::ne
 #[cfg(test)]
 mod tests {
     use super::{
-        complete_unless_cancelled, consumes_bound_routing, give_up_rewrite_if_pending,
-        is_blank_transcription, is_local_endpoint, live_text_source, preview_prompt_name,
-        rewrite_given_up, rewrite_needed, rewrite_skipped, server_still_cold,
+        cleanup_added_commentary, complete_unless_cancelled, consumes_bound_routing,
+        give_up_rewrite_if_pending, is_blank_transcription, is_local_endpoint, live_text_source,
+        preview_prompt_name, rewrite_given_up, rewrite_needed, rewrite_skipped, server_still_cold,
         should_use_streaming_overlay, skip_rewrite_if_pending, strip_think_block, AppSettings,
         LiveTextSource, OverrideScope, RewriteWindow, COLD_SERVER_WAIT,
     };
@@ -1728,6 +1747,19 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn cleanup_output_with_appended_notes_is_rejected() {
+        let transcript = "Bonjour, euh, je voulais dire que ça marche.";
+        assert!(!cleanup_added_commentary(
+            transcript,
+            "Bonjour, je voulais dire que ça marche."
+        ));
+        let with_notes = format!(
+            "{transcript}\n\nFixes applied:\n- Removed fillers and self-corrections.\n- Fixed stutters.\n\nNote: nothing else changed."
+        );
+        assert!(cleanup_added_commentary(transcript, &with_notes));
+    }
 
     #[test]
     fn a_pending_rewrite_can_be_skipped_once_and_only_while_pending() {
