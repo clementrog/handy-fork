@@ -271,6 +271,16 @@ mod backend {
         }
     }
 
+    /// How well the draft on screen agrees with each of two candidate
+    /// transcripts, without ending the draft.
+    pub fn draft_agreements(first: &str, second: &str) -> Option<(f32, f32)> {
+        let log = preview();
+        if log.updates == 0 {
+            return None;
+        }
+        Some((log.agreement_with(first)?, log.agreement_with(second)?))
+    }
+
     /// The draft shown during the recording that just ended, if one ran.
     pub fn take_preview() -> Option<super::PreviewLog> {
         let log = std::mem::replace(&mut *preview(), super::PreviewLog::new());
@@ -292,6 +302,9 @@ mod backend {
     pub fn feed(_samples: &[f32]) {}
     pub fn stop_session() {}
     pub fn remember_language(_language: &str) {}
+    pub fn draft_agreements(_first: &str, _second: &str) -> Option<(f32, f32)> {
+        None
+    }
     pub fn take_preview() -> Option<super::PreviewLog> {
         None
     }

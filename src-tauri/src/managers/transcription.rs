@@ -1330,11 +1330,40 @@ impl TranscriptionManager {
                             run_options.family.is_some()
                         );
 
+                        let retry_options = (run_options.language.is_none()
+                            && model_is_whisper
+                            && model_languages.iter().any(|l| l == "en"))
+                        .then(|| RunOptions {
+                            language: Some("en".to_string()),
+                            ..run_options.clone()
+                        });
                         session
                             .run(&audio, &run_options)
                             .map(|t| {
                                 // Whisper's audio-based LID (auto mode only;
                                 // `None` when a language hint was passed).
+                                if let (Some("fr"), Some(retry)) =
+                                    (t.language.as_deref(), retry_options.as_ref())
+                                {
+                                    // Accented English is often decoded as French,
+                                    // which translates it. The live draft heard the
+                                    // audio itself: let it arbitrate.
+                                    if let Ok(en) = session.run(&audio, retry) {
+                                        let agreements =
+                                            crate::live_transcription::draft_agreements(
+                                                &t.text, &en.text,
+                                            );
+                                        debug!(
+                                            "lang-check: draft agreement fr/en = {:?}",
+                                            agreements
+                                        );
+                                        if agreements.is_some_and(|(fr, en)| prefer_english(fr, en))
+                                        {
+                                            model_detected_language = Some("en".to_string());
+                                            return en.text;
+                                        }
+                                    }
+                                }
                                 model_detected_language = t.language;
                                 t.text
                             })
@@ -1712,6 +1741,12 @@ fn resolve_output_language_evidence(
 /// Upgrade [`OutputLanguageEvidence::Unknown`] with the language the model
 /// itself detected during the run (audio-based LID, e.g. Whisper in auto
 /// mode). Stronger evidence resolved before the run is never overridden.
+/// Whether a re-run in English beats the French Whisper auto-detected, judged
+/// by how much of each the live draft already had on screen.
+fn prefer_english(fr_agreement: f32, en_agreement: f32) -> bool {
+    en_agreement >= 0.5 && en_agreement >= fr_agreement + 0.25
+}
+
 fn with_model_detected_language(
     evidence: OutputLanguageEvidence,
     detected: Option<String>,
@@ -2145,6 +2180,17 @@ pub fn get_available_accelerators() -> AvailableAccelerators {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn english_wins_only_when_the_draft_clearly_heard_it() {
+        // 2026-10-27 clip: the draft matched the English re-run, not the French.
+        assert!(prefer_english(0.15, 0.85));
+        // Genuine French: the draft agrees with the French result.
+        assert!(!prefer_english(0.9, 0.1));
+        // Both weak or close: keep what Whisper detected.
+        assert!(!prefer_english(0.2, 0.4));
+        assert!(!prefer_english(0.6, 0.7));
+    }
+
     use super::*;
 
     fn languages(codes: &[&str]) -> Vec<String> {
