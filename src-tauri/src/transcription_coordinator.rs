@@ -974,7 +974,7 @@ mod tests {
     fn route() -> Option<PostProcessOverride> {
         Some(PostProcessOverride {
             prompt_id: Some("structured".into()),
-            model: None,
+            ..Default::default()
         })
     }
 

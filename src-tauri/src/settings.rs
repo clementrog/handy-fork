@@ -552,12 +552,15 @@ pub struct PostProcessOverrides {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PostProcessOverride {
     pub prompt_id: Option<String>,
+    /// Post-process provider id, e.g. "anthropic" for one mode while the
+    /// others stay on the provider selected in settings.
+    pub provider_id: Option<String>,
     pub model: Option<String>,
 }
 
 impl PostProcessOverride {
     pub fn is_empty(&self) -> bool {
-        self.prompt_id.is_none() && self.model.is_none()
+        self.prompt_id.is_none() && self.provider_id.is_none() && self.model.is_none()
     }
 }
 
@@ -593,13 +596,28 @@ impl PostProcessOverrides {
 ///
 /// The caller must not persist the result: that is what keeps these flags
 /// runtime-only. An unknown prompt id is ignored (warned), so a typo routes to
-/// the configured prompt instead of silently disabling post-processing.
+/// the configured prompt instead of silently disabling post-processing. An
+/// unknown provider id is ignored the same way, together with the model that
+/// came with it: that model belongs to the provider that was not found. The
+/// provider is switched before the model is applied, so `--model` names a
+/// model of that provider.
 pub fn apply_post_process_override(settings: &mut AppSettings, override_: &PostProcessOverride) {
     if let Some(id) = &override_.prompt_id {
         if settings.post_process_prompts.iter().any(|p| &p.id == id) {
             settings.post_process_selected_prompt_id = Some(id.clone());
         } else {
             warn!("--prompt-id '{}' not in post_process_prompts; ignoring", id);
+        }
+    }
+    if let Some(id) = &override_.provider_id {
+        if settings.post_process_providers.iter().any(|p| &p.id == id) {
+            settings.post_process_provider_id = id.clone();
+        } else {
+            warn!(
+                "--provider '{}' not in post_process_providers; ignoring it and its --model",
+                id
+            );
+            return;
         }
     }
     if let Some(model) = &override_.model {
@@ -1796,6 +1814,7 @@ mod tests {
             &PostProcessOverride {
                 prompt_id: Some("b".into()),
                 model: Some("some-model".into()),
+                ..Default::default()
             },
         );
 
@@ -1825,7 +1844,7 @@ mod tests {
             &mut settings,
             &PostProcessOverride {
                 prompt_id: Some("nope".into()),
-                model: None,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -1835,10 +1854,86 @@ mod tests {
         );
     }
 
+    /// `--provider` moves one action to another provider, and `--model` then
+    /// names that provider's model; the selected provider keeps its own.
+    #[test]
+    fn cli_provider_override_switches_provider_before_applying_the_model() {
+        let mut stored = two_prompt_settings();
+        stored.post_process_provider_id = "custom".into();
+        stored
+            .post_process_models
+            .insert("custom".into(), "local-model".into());
+        let before = serde_json::to_value(&stored).expect("serialize");
+
+        let mut effective = stored.clone();
+        apply_post_process_override(
+            &mut effective,
+            &PostProcessOverride {
+                prompt_id: Some("b".into()),
+                provider_id: Some("anthropic".into()),
+                model: Some("claude-haiku-5-5".into()),
+            },
+        );
+
+        assert_eq!(effective.post_process_provider_id, "anthropic");
+        assert_eq!(
+            effective
+                .post_process_models
+                .get("anthropic")
+                .map(String::as_str),
+            Some("claude-haiku-5-5")
+        );
+        assert_eq!(
+            effective
+                .post_process_models
+                .get("custom")
+                .map(String::as_str),
+            Some("local-model"),
+            "the provider the other modes use keeps its model"
+        );
+        assert_eq!(
+            serde_json::to_value(&stored).expect("serialize"),
+            before,
+            "the persisted settings must not change"
+        );
+    }
+
+    /// A provider typo must not send that provider's model to the selected
+    /// provider (a cloud model name to the local server).
+    #[test]
+    fn cli_override_with_an_unknown_provider_drops_its_model() {
+        let mut settings = two_prompt_settings();
+        settings.post_process_provider_id = "custom".into();
+        settings
+            .post_process_models
+            .insert("custom".into(), "local-model".into());
+        apply_post_process_override(
+            &mut settings,
+            &PostProcessOverride {
+                prompt_id: Some("b".into()),
+                provider_id: Some("nope".into()),
+                model: Some("claude-haiku-5-5".into()),
+            },
+        );
+        assert_eq!(settings.post_process_provider_id, "custom");
+        assert_eq!(
+            settings
+                .post_process_models
+                .get("custom")
+                .map(String::as_str),
+            Some("local-model")
+        );
+        assert_eq!(
+            settings.post_process_selected_prompt_id.as_deref(),
+            Some("b"),
+            "the prompt routing still applies"
+        );
+    }
+
     fn route() -> PostProcessOverride {
         PostProcessOverride {
             prompt_id: Some("b".into()),
-            model: None,
+            ..Default::default()
         }
     }
 

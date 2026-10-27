@@ -30,6 +30,12 @@ pub struct CliArgs {
     #[arg(long)]
     pub prompt_id: Option<String>,
 
+    /// Route this --toggle-post-process action to a post-process provider id
+    /// (e.g. anthropic) instead of the selected one. Runtime-only, like
+    /// --prompt-id; --model then names that provider's model.
+    #[arg(long, value_name = "ID")]
+    pub provider: Option<String>,
+
     /// Enable debug mode with verbose logging
     #[arg(long)]
     pub debug: bool,

@@ -880,13 +880,15 @@ pub fn run(cli_args: CliArgs) {
             if args.iter().any(|a| a == "--toggle-transcription") {
                 signal_handle::send_transcription_input(app, "transcribe", "CLI", None);
             } else if args.iter().any(|a| a == "--toggle-post-process") {
-                // `--prompt-id` / `--model` are runtime-only routing for THIS
-                // action: they ride along with the input, get bound to the
-                // recording it starts, and never touch the settings store (see
-                // AGENTS.md, "CLI Parameters"). They mean nothing without
-                // post-processing, so they are read only on this branch.
+                // `--prompt-id` / `--provider` / `--model` are runtime-only
+                // routing for THIS action: they ride along with the input, get
+                // bound to the recording it starts, and never touch the
+                // settings store (see AGENTS.md, "CLI Parameters"). They mean
+                // nothing without post-processing, so they are read only on
+                // this branch.
                 let route = crate::settings::PostProcessOverride {
                     prompt_id: crate::cli::cli_value(&args, "--prompt-id"),
+                    provider_id: crate::cli::cli_value(&args, "--provider"),
                     model: crate::cli::cli_value(&args, "--model"),
                 };
                 if !route.is_empty() {

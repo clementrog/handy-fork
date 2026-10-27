@@ -181,6 +181,7 @@ Handy supports command-line parameters on all platforms for integration with scr
 | `--toggle-post-process`  | Toggle recording with post-processing on/off               |
 | `--cancel`               | Cancel the current operation on a running instance         |
 | `--prompt-id <ID>`       | Route the next post-process action to this prompt          |
+| `--provider <ID>`        | Use this post-process provider for the next action         |
 | `--model <ID>`           | Use this post-process model for the next action            |
 | `--start-hidden`         | Launch without showing the main window (tray icon visible) |
 | `--no-tray`              | Launch without system tray (closing window quits the app)  |
@@ -230,6 +231,7 @@ Notes for agents working on Clément's fork. Upstream's sections above stay as t
 - Never use the `handy_keys` keyboard backend: its session-wide event tap froze every key and click on the Mac. Use `tauri`. The setting is nested: `settings.keyboard_implementation`
 - His lid is always closed, so the built-in microphone gives only zeros. A silent recording is not a lost permission: never run `tccutil reset` on that alone. Check the default input and `ioreg -r -k AppleClamshellState` first
 - Before a test recording, check whether a call, a game or music uses the microphone or the speakers: recording mutes his sound (`mute_while_recording`). Keep start-only tests under half a second. A full dictation writes a history row and reaches the voice corpus
+- Mode 2 (`~/handy-modes/mode2-structured.sh`) runs on Claude: it passes `--provider anthropic --model <claude model>`, so only that dictation leaves the Mac; Mode 1 and the rest stay on the local MLX server. The built-in `anthropic` provider uses the native Messages API (prompt cached, low effort, thinking off, 15 s timeout, transcript kept on any failure). Its key comes from the settings if set, else `ANTHROPIC_KEY_HANDY` in `~/.config/anthropic-personal/anthropic-personal.env`, read on each dictation. Never print it, and never export it as `ANTHROPIC_API_KEY`: Claude Code would bill the API instead of his Max plan. Live checks: `cargo test --lib live_ -- --ignored --nocapture` (spends a few cents of API)
 - Test on his real voice without him: `/Users/clement/projects/voice-corpus/raw/{fr,en}/` with `handy --transcribe-file <wav> --json`. Timings are in `~/Library/Logs/com.pais.handy/timing.log`
 - An older app build rejects `--pressed-at` and the `"notch"` overlay value. Before rolling the app back, put back `~/handy-modes`, `~/.hammerspoon/init.lua` and `overlay_position`
 - The Handy log is not reset on launch: never baseline a log watcher on a count of 0

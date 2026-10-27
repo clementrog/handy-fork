@@ -418,6 +418,99 @@ fn warm_up_post_processing(app: &AppHandle) {
     });
 }
 
+/// The built-in Anthropic provider, which is called through the native
+/// Messages API rather than its OpenAI-compatible endpoint: only the native API
+/// caches the prompt and lets the request turn thinking off.
+const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
+
+/// How long a dictation waits on the Anthropic API before it is used as
+/// transcribed. On 14 real Mode 2 dictations (2026-10-27), Claude Sonnet 5.5
+/// answered in 2.9 s at the median and 4.4 s at worst, so this is more than
+/// three times the slowest answer, and still no longer than the local 32B
+/// model took on the same dictations (9 s median, 16 s at worst, 67 s cold).
+const ANTHROPIC_REWRITE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Split a prompt template at its first `${output}`: the text before it is the
+/// same on every dictation, so a provider can cache it; the transcript and the
+/// rest of the template (any later `${output}` filled in too) follow. A
+/// template without the placeholder gets the transcript after it.
+fn split_prompt_at_output(prompt: &str, transcription: &str) -> (String, String) {
+    match prompt.split_once("${output}") {
+        Some((fixed, rest)) => (
+            fixed.to_string(),
+            format!(
+                "{}{}",
+                transcription,
+                rest.replace("${output}", transcription)
+            ),
+        ),
+        None => (prompt.to_string(), transcription.to_string()),
+    }
+}
+
+/// Rewrite through the Anthropic Messages API. Any failure (no key, network,
+/// timeout, an error status, a refusal, a reply cut short or empty) returns
+/// None, and the caller uses the transcript as it is: the dictation is never
+/// lost to the API.
+async fn rewrite_with_anthropic(
+    provider: &crate::settings::PostProcessProvider,
+    settings_key: String,
+    model: &str,
+    prompt: &str,
+    transcription: &str,
+) -> Option<String> {
+    let api_key = Some(settings_key)
+        .filter(|key| !key.trim().is_empty())
+        .or_else(crate::llm_client::anthropic_key_from_file);
+    let Some(api_key) = api_key else {
+        warn!("No Anthropic API key in settings or the key file; using the transcript as it is");
+        crate::dictation_timing::note("rewrite", "no_api_key");
+        return None;
+    };
+
+    let (fixed_prompt, dictation) = split_prompt_at_output(prompt, transcription);
+    match crate::llm_client::send_anthropic_message(
+        provider,
+        &api_key,
+        model,
+        &fixed_prompt,
+        &dictation,
+        ANTHROPIC_REWRITE_TIMEOUT,
+    )
+    .await
+    {
+        Ok(Some(content)) => {
+            let content = strip_invisible_chars(&content);
+            if content.trim().is_empty() {
+                error!(
+                    "Anthropic returned only invisible characters; using the transcript as it is"
+                );
+                crate::dictation_timing::note("rewrite", "api_empty");
+                return None;
+            }
+            debug!(
+                "Anthropic post-processing succeeded (model: {}). Output length: {} chars",
+                model,
+                content.len()
+            );
+            Some(content)
+        }
+        Ok(None) => {
+            error!("Anthropic response has no text; using the transcript as it is");
+            crate::dictation_timing::note("rewrite", "api_empty");
+            None
+        }
+        Err(e) => {
+            error!(
+                "Anthropic post-processing failed (model: {}): {}. Using the transcript as it is",
+                model, e
+            );
+            crate::dictation_timing::note("rewrite", "api_failed");
+            None
+        }
+    }
+}
+
 async fn post_process_transcription(settings: &AppSettings, transcription: &str) -> Option<String> {
     if is_blank_transcription(transcription) {
         debug!("Post-processing skipped because the transcription is empty");
@@ -484,6 +577,10 @@ async fn post_process_transcription(settings: &AppSettings, transcription: &str)
         .get(&provider.id)
         .cloned()
         .unwrap_or_default();
+
+    if provider.id == ANTHROPIC_PROVIDER_ID {
+        return rewrite_with_anthropic(&provider, api_key, &model, &prompt, transcription).await;
+    }
 
     // Ask these providers to skip reasoning/thinking — post-processing rarely
     // benefits from it and it adds seconds of latency. llm_client picks the
@@ -1891,5 +1988,259 @@ mod tests {
         let mut other = settings_with_preview_prompt(true);
         other.post_process_selected_prompt_id = Some("cleanup".into());
         assert_eq!(preview_prompt_name(&other, true), None);
+    }
+}
+
+#[cfg(test)]
+mod anthropic_rewrite_tests {
+    use super::{post_process_transcription, split_prompt_at_output, ANTHROPIC_PROVIDER_ID};
+    use crate::settings::{
+        apply_post_process_override, get_default_settings, AppSettings, LLMPrompt,
+        PostProcessOverride,
+    };
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const PROMPT: &str = "Rewrite this voice transcript.\n\nTranscript:\n${output}";
+
+    /// Answer one request with `status` and `body`, returning the request's
+    /// JSON body through the handle.
+    async fn serve_one(
+        status: &'static str,
+        body: String,
+    ) -> (String, tokio::task::JoinHandle<serde_json::Value>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0_u8; 8192];
+            let body_start = loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                request.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&request).to_string();
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let length = text[..head_end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= head_end + 4 + length {
+                        break head_end + 4;
+                    }
+                }
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            serde_json::from_slice(&request[body_start..]).unwrap()
+        });
+        (format!("http://{address}"), handle)
+    }
+
+    /// His settings in miniature: the local server selected for every mode,
+    /// with the routing Mode 2's script sends applied on top.
+    fn mode2_settings(anthropic_base_url: &str, settings_key: &str, prompt: &str) -> AppSettings {
+        let mut settings = get_default_settings();
+        settings.post_process_provider_id = "custom".into();
+        settings.post_process_models.insert(
+            "custom".into(),
+            "mlx-community/Qwen2.5-32B-Instruct-4bit".into(),
+        );
+        settings.post_process_prompts = vec![LLMPrompt {
+            id: "mode2_structured".into(),
+            name: "Mode 2".into(),
+            prompt: prompt.into(),
+            preview_before_paste: true,
+            rewrite_triggers: Vec::new(),
+        }];
+        for provider in settings.post_process_providers.iter_mut() {
+            if provider.id == ANTHROPIC_PROVIDER_ID {
+                provider.base_url = anthropic_base_url.into();
+            }
+        }
+        settings
+            .post_process_api_keys
+            .insert(ANTHROPIC_PROVIDER_ID.into(), settings_key.into());
+        apply_post_process_override(
+            &mut settings,
+            &PostProcessOverride {
+                prompt_id: Some("mode2_structured".into()),
+                provider_id: Some(ANTHROPIC_PROVIDER_ID.into()),
+                model: Some(
+                    std::env::var("HANDY_LIVE_MODEL")
+                        .unwrap_or_else(|_| "claude-sonnet-5-5".into()),
+                ),
+            },
+        );
+        settings
+    }
+
+    #[test]
+    fn the_prompt_splits_at_the_transcript_so_its_fixed_part_can_be_cached() {
+        assert_eq!(
+            split_prompt_at_output(PROMPT, "bonjour"),
+            (
+                "Rewrite this voice transcript.\n\nTranscript:\n".to_string(),
+                "bonjour".to_string()
+            )
+        );
+        assert_eq!(
+            split_prompt_at_output("Before ${output} after ${output}.", "x"),
+            ("Before ".to_string(), "x after x.".to_string())
+        );
+        assert_eq!(
+            split_prompt_at_output("No placeholder", "x"),
+            ("No placeholder".to_string(), "x".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn mode2_routing_reaches_the_messages_api_and_returns_its_rewrite() {
+        let answer = serde_json::json!({
+            "content": [{ "type": "text", "text": "- Point un\n- Point deux" }],
+            "stop_reason": "end_turn"
+        });
+        let (base_url, request) = serve_one("200 OK", answer.to_string()).await;
+        let settings = mode2_settings(&base_url, "test-key", PROMPT);
+
+        let result = post_process_transcription(&settings, "point un et point deux").await;
+
+        assert_eq!(result.as_deref(), Some("- Point un\n- Point deux"));
+        let body = request.await.unwrap();
+        assert_eq!(body["model"], "claude-sonnet-5-5");
+        let content = &body["messages"][0]["content"];
+        assert_eq!(
+            content[0]["text"],
+            "Rewrite this voice transcript.\n\nTranscript:\n"
+        );
+        assert_eq!(content[0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(content[1]["text"], "point un et point deux");
+    }
+
+    /// The caller keeps the transcript whenever the rewrite returns None.
+    #[tokio::test]
+    async fn an_api_error_leaves_the_transcript_to_be_used_as_it_is() {
+        let (base_url, _request) = serve_one(
+            "529 Overloaded",
+            r#"{"type":"error","error":{"type":"overloaded_error"}}"#.into(),
+        )
+        .await;
+        let settings = mode2_settings(&base_url, "test-key", PROMPT);
+        assert_eq!(
+            post_process_transcription(&settings, "point un").await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_cut_short_is_never_pasted() {
+        let answer = serde_json::json!({
+            "content": [{ "type": "text", "text": "- Point un" }],
+            "stop_reason": "max_tokens"
+        });
+        let (base_url, _request) = serve_one("200 OK", answer.to_string()).await;
+        let settings = mode2_settings(&base_url, "test-key", PROMPT);
+        assert_eq!(
+            post_process_transcription(&settings, "point un et point deux").await,
+            None
+        );
+    }
+
+    /// Mode 1's routing (prompt and model only) keeps the selected local
+    /// provider: the Anthropic branch is never taken for it.
+    #[test]
+    fn mode1_routing_stays_on_the_local_provider() {
+        let mut settings = get_default_settings();
+        settings.post_process_provider_id = "custom".into();
+        apply_post_process_override(
+            &mut settings,
+            &PostProcessOverride {
+                prompt_id: None,
+                provider_id: None,
+                model: Some("mlx-community/Qwen2.5-14B-Instruct-4bit".into()),
+            },
+        );
+        assert_eq!(settings.post_process_provider_id, "custom");
+        let provider = settings.active_post_process_provider().unwrap();
+        assert_ne!(provider.id, ANTHROPIC_PROVIDER_ID);
+        assert!(super::is_local_endpoint(&provider.base_url));
+    }
+
+    /// The real 15 s bound, against an address that never answers.
+    #[tokio::test]
+    #[ignore = "slow: waits out the real timeout"]
+    async fn an_unreachable_api_costs_at_most_the_timeout() {
+        let settings = mode2_settings("http://10.255.255.1/v1", "test-key", PROMPT);
+        let started = Instant::now();
+        assert_eq!(
+            post_process_transcription(&settings, "point un").await,
+            None
+        );
+        let waited = started.elapsed();
+        println!("gave up after {:?}", waited);
+        assert!(waited < super::ANTHROPIC_REWRITE_TIMEOUT + Duration::from_secs(1));
+    }
+
+    fn live_mode2_prompt() -> String {
+        let path = std::path::Path::new(&std::env::var("HOME").unwrap())
+            .join("Library/Application Support/com.pais.handy/settings_store.json");
+        let store: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let settings = store.get("settings").unwrap_or(&store);
+        settings["post_process_prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "mode2_structured")
+            .unwrap()["prompt"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// The real path: his Mode 2 prompt, the built-in provider's URL, and the
+    /// key read from the key file (the settings hold none).
+    #[tokio::test]
+    #[ignore = "calls the Anthropic API with the key from the key file"]
+    async fn live_mode2_on_claude_keeps_french_in_french() {
+        let settings = mode2_settings("https://api.anthropic.com/v1", "", &live_mode2_prompt());
+        let transcript = "Alors euh deux trucs. Le mode 1 il est bien mais euh le nom il est pas clair, j'aimerais un nom plus simple. Et est-ce que tu peux checker si Clément Spiers a bien reçu l'invitation pour le call de jeudi ?";
+        let started = Instant::now();
+        let result = post_process_transcription(&settings, transcript).await;
+        println!("{:?} -> {:?}", started.elapsed(), result);
+        let result = result.expect("a rewrite");
+        let lower = format!(" {} ", result.to_lowercase());
+        let french = [" le ", " la ", " est ", " pas ", " un ", " si ", " de "]
+            .iter()
+            .filter(|w| lower.contains(*w))
+            .count();
+        let english = [" the ", " is ", " not ", " if ", " of ", " and "]
+            .iter()
+            .filter(|w| lower.contains(*w))
+            .count();
+        assert!(french >= 3 && english == 0, "not French: {result}");
+        assert!(result.contains("Spiers"));
+    }
+
+    #[tokio::test]
+    #[ignore = "calls the Anthropic API"]
+    async fn live_a_rejected_key_leaves_the_transcript() {
+        let settings = mode2_settings(
+            "https://api.anthropic.com/v1",
+            "sk-ant-api03-invalid",
+            &live_mode2_prompt(),
+        );
+        let started = Instant::now();
+        assert_eq!(
+            post_process_transcription(&settings, "point un et point deux").await,
+            None
+        );
+        println!("fell back after {:?}", started.elapsed());
     }
 }
