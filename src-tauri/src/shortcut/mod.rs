@@ -1015,6 +1015,11 @@ pub fn change_whats_new_last_seen_version_setting(
 #[specta::specta]
 pub fn update_custom_words(app: AppHandle, words: Vec<String>) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
+    crate::vocabulary::remember_deletions(
+        &settings.custom_words,
+        &words,
+        &mut settings.vocabulary_exclusions,
+    );
     settings.custom_words = words;
     settings::write_settings(&app, settings);
     Ok(())

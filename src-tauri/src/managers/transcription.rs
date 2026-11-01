@@ -8,6 +8,7 @@ use crate::settings::{
     get_settings, AppSettings, ModelUnloadTimeout, OrtAcceleratorSetting,
     TranscribeAcceleratorSetting,
 };
+use crate::vocabulary::{VocabularyCache, VocabularySnapshot, WHISPER_PROMPT_TOKENS};
 use anyhow::Result;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -111,6 +112,7 @@ struct FinalizedStreamText {
     output_language: OutputLanguageEvidence,
     /// The streaming model's supported languages, for text-based detection.
     supported_languages: Vec<String>,
+    model_family: String,
 }
 
 /// Routes real-time audio frames to the active streaming worker. Shared between
@@ -190,6 +192,20 @@ enum LoadedEngine {
     Cohere(CohereModel),
 }
 
+impl LoadedEngine {
+    fn family(&self) -> String {
+        match self {
+            Self::TranscribeCpp(session) => session.model().arch(),
+            Self::Parakeet(_) => "parakeet".into(),
+            Self::Moonshine(_) | Self::MoonshineStreaming(_) => "moonshine".into(),
+            Self::SenseVoice(_) => "sense_voice".into(),
+            Self::GigaAM(_) => "gigaam".into(),
+            Self::Canary(_) => "canary".into(),
+            Self::Cohere(_) => "cohere".into(),
+        }
+    }
+}
+
 /// RAII guard that clears the `is_loading` flag and notifies waiters on drop.
 /// Ensures the loading flag is always reset, even on early returns or panics.
 pub struct LoadingGuard {
@@ -246,6 +262,8 @@ impl Drop for StreamWorkerGuard {
 
 #[derive(Clone)]
 pub struct TranscriptionManager {
+    vocabulary_cache: Arc<VocabularyCache>,
+    recording_vocabulary: Arc<Mutex<Option<Arc<VocabularySnapshot>>>>,
     engine: Arc<Mutex<Option<LoadedEngine>>>,
     model_manager: Arc<ModelManager>,
     app_handle: AppHandle,
@@ -282,6 +300,8 @@ pub struct TranscriptionManager {
 impl TranscriptionManager {
     pub fn new(app_handle: &AppHandle, model_manager: Arc<ModelManager>) -> Result<Self> {
         let manager = Self {
+            vocabulary_cache: Arc::new(VocabularyCache::new(app_handle.path().home_dir().ok())),
+            recording_vocabulary: Arc::new(Mutex::new(None)),
             engine: Arc::new(Mutex::new(None)),
             model_manager,
             app_handle: app_handle.clone(),
@@ -945,6 +965,7 @@ impl TranscriptionManager {
         // the engine can be moved into return_engine().
         let mut finalize_reply: Option<mpsc::Sender<Option<FinalizedStreamText>>> = None;
         let mut finalize_result: Option<Option<FinalizedStreamText>> = None;
+        let model_family = engine.family();
         let stream_started = 'stream: {
             let session = match &mut engine {
                 LoadedEngine::TranscribeCpp(s) => s,
@@ -1031,6 +1052,7 @@ impl TranscriptionManager {
                                     text: stream.text().full,
                                     output_language,
                                     supported_languages: languages.clone(),
+                                    model_family: model_family.clone(),
                                 })
                             }
                             Err(e) => {
@@ -1096,13 +1118,34 @@ impl TranscriptionManager {
         }
     }
 
-    /// Flush the active stream and return its final, post-filtered text.
-    ///
-    /// `Ok(None)` means no usable stream was active and the caller may fall back
-    /// to batch transcription. `Err` means finalize itself failed or timed out.
-    /// A timeout may still leave the worker holding the engine, so callers
-    /// should surface it instead of immediately starting a batch fallback.
-    pub fn finalize_stream(&self) -> Result<Option<String>> {
+    /// Freeze manual and cached shared vocabulary before capture begins.
+    pub fn begin_recording_vocabulary(&self, settings: &AppSettings) {
+        let snapshot = self.capture_vocabulary(settings);
+        *self
+            .recording_vocabulary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+    }
+
+    pub fn capture_vocabulary(&self, settings: &AppSettings) -> Arc<VocabularySnapshot> {
+        Arc::new(VocabularySnapshot::capture(
+            &self.vocabulary_cache,
+            &settings.custom_words,
+            &settings.vocabulary_exclusions,
+        ))
+    }
+
+    pub fn take_recording_vocabulary(&self) -> Arc<VocabularySnapshot> {
+        self.recording_vocabulary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_else(|| self.capture_vocabulary(&get_settings(&self.app_handle)))
+    }
+
+    /// Flush the active stream. A timeout must not fall back to batch ASR while
+    /// the streaming worker may still hold the engine.
+    pub fn finalize_stream(&self, vocabulary: &VocabularySnapshot) -> Result<Option<String>> {
         let Some(tx) = self.router.take() else {
             return Ok(None);
         };
@@ -1123,7 +1166,8 @@ impl TranscriptionManager {
             }
         };
 
-        let settings = get_settings(&self.app_handle);
+        let mut settings = get_settings(&self.app_handle);
+        settings.custom_words = vocabulary.manual_words().to_vec();
         // Streaming models do not receive a decode prompt, so custom words
         // always go through the shared fuzzy post-correction path.
         let filtered = post_process_transcription_text(
@@ -1135,7 +1179,11 @@ impl TranscriptionManager {
         );
 
         self.maybe_unload_immediately("streaming transcription");
-        Ok(Some(filtered))
+        Ok(Some(vocabulary.correct(
+            &filtered,
+            finalized.output_language.language(),
+            &finalized.model_family,
+        )))
     }
 
     /// Abandon any active stream without producing text (e.g. on cancel).
@@ -1164,6 +1212,15 @@ impl TranscriptionManager {
     }
 
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
+        let vocabulary = self.capture_vocabulary(&get_settings(&self.app_handle));
+        self.transcribe_with_vocabulary(audio, &vocabulary)
+    }
+
+    pub fn transcribe_with_vocabulary(
+        &self,
+        audio: Vec<f32>,
+        vocabulary: &VocabularySnapshot,
+    ) -> Result<String> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
             return Err(anyhow::anyhow!(
@@ -1199,8 +1256,9 @@ impl TranscriptionManager {
             }
         }
 
-        // Get current settings for configuration
-        let settings = get_settings(&self.app_handle);
+        // The vocabulary is from recording start, even if settings changed meanwhile.
+        let mut settings = get_settings(&self.app_handle);
+        settings.custom_words = vocabulary.manual_words().to_vec();
 
         // Validate selected language against the model's supported languages.
         // If the language isn't supported, fall back to "auto" to prevent errors.
@@ -1240,7 +1298,7 @@ impl TranscriptionManager {
         // Perform transcription with the appropriate engine.
         // We use catch_unwind to prevent engine panics from poisoning the mutex,
         // which would make the app hang indefinitely on subsequent operations.
-        let (result, output_language, model_languages) = {
+        let (result, output_language, model_languages, model_family) = {
             let mut engine_guard = self.lock_engine();
 
             // Take the engine out so we own it during transcription.
@@ -1257,6 +1315,7 @@ impl TranscriptionManager {
 
             // Release the lock before transcribing — no mutex held during the engine call
             drop(engine_guard);
+            let model_family = engine.family();
 
             // Probe live transcribe-cpp capabilities once (cheap GGUF-metadata
             // reads); the loaded session is the source of truth, not the
@@ -1297,13 +1356,16 @@ impl TranscriptionManager {
                         // whisper run extension to a non-whisper arch is rejected
                         // with INVALID_ARG, so skip it there and let the fuzzy
                         // post-correction handle custom words instead.
-                        let family = if settings.custom_words.is_empty() || !model_is_whisper {
-                            None
+                        let family = if model_is_whisper {
+                            vocabulary.whisper_prompt(&session.model()).map(|prompt| {
+                                RunExtension::Whisper(WhisperRunOptions {
+                                    initial_prompt: Some(prompt),
+                                    max_prev_context_tokens: Some(WHISPER_PROMPT_TOKENS as i32),
+                                    ..Default::default()
+                                })
+                            })
                         } else {
-                            Some(RunExtension::Whisper(WhisperRunOptions {
-                                initial_prompt: Some(settings.custom_words.join(", ")),
-                                ..Default::default()
-                            }))
+                            None
                         };
 
                         let run_plan = transcribe_cpp_run_plan(
@@ -1510,7 +1572,7 @@ impl TranscriptionManager {
                 crate::live_transcription::remember_language(language);
             }
 
-            (text, output_language, model_languages)
+            (text, output_language, model_languages, model_family)
         };
 
         // Apply fuzzy word correction if custom words are configured — UNLESS the
@@ -1543,7 +1605,11 @@ impl TranscriptionManager {
             elapsed_secs, audio_secs, speedup, translation_note
         );
 
-        let final_result = filtered_result;
+        let language = output_language
+            .language()
+            .map(str::to_owned)
+            .or_else(|| detect_output_language(&filtered_result, &model_languages));
+        let final_result = vocabulary.correct(&filtered_result, language.as_deref(), &model_family);
 
         if final_result.is_empty() {
             info!("Transcription result is empty");

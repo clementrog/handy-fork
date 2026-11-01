@@ -924,6 +924,7 @@ pub(crate) async fn process_transcription_output(
     transcription: &str,
     post_process: bool,
     scope: OverrideScope,
+    vocabulary: &crate::vocabulary::VocabularySnapshot,
 ) -> ProcessedTranscription {
     let mut settings = get_settings(app);
     // Runtime-only routing bound to this recording by the CLI invocation that
@@ -955,6 +956,23 @@ pub(crate) async fn process_transcription_output(
     }
 
     if post_process {
+        if let (Some(provider), Some(prompt_id)) = (
+            settings.active_post_process_provider().cloned(),
+            settings.post_process_selected_prompt_id.clone(),
+        ) {
+            if let Some(prompt) = settings
+                .post_process_prompts
+                .iter_mut()
+                .find(|p| p.id == prompt_id)
+            {
+                prompt.prompt = vocabulary.mode1_prompt(
+                    &prompt.prompt,
+                    &prompt.id,
+                    &provider.id,
+                    &provider.base_url,
+                );
+            }
+        }
         let triggers = settings
             .post_process_selected_prompt_id
             .as_ref()
@@ -1024,6 +1042,7 @@ impl ShortcutAction for TranscribeAction {
         let plan_started = Instant::now();
         let settings = get_settings(app);
         let is_always_on = settings.always_on_microphone;
+        tm.begin_recording_vocabulary(&settings);
 
         let selected_model_info = app
             .state::<Arc<ModelManager>>()
@@ -1302,6 +1321,7 @@ impl ShortcutAction for TranscribeAction {
         let binding_id = binding_id.to_string(); // Clone binding_id for the async task
         let post_process = self.post_process;
         let cancel_generation = rm.cancel_generation();
+        let vocabulary = tm.take_recording_vocabulary();
 
         tauri::async_runtime::spawn(async move {
             let mut finish_guard = FinishGuard::new(ah.clone());
@@ -1369,7 +1389,7 @@ impl ShortcutAction for TranscribeAction {
                     // running, finalize it and use its text (all audio was already
                     // fed to the stream); otherwise batch-transcribe the samples.
                     let transcription_time = Instant::now();
-                    let transcription_result = match tm.finalize_stream() {
+                    let transcription_result = match tm.finalize_stream(&vocabulary) {
                         // A finalized stream with usable text wins. An empty result
                         // (no active stream, produced nothing, or a finalize error
                         // after the engine was returned) falls back to a full batch
@@ -1377,7 +1397,7 @@ impl ShortcutAction for TranscribeAction {
                         // surfaced instead — the worker may still hold the engine,
                         // so a batch fallback would contend with it.
                         Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
-                        Ok(_) => tm.transcribe(samples),
+                        Ok(_) => tm.transcribe_with_vocabulary(samples, &vocabulary),
                         Err(err) => Err(err),
                     };
 
@@ -1470,6 +1490,7 @@ impl ShortcutAction for TranscribeAction {
                                         &transcription,
                                         post_process,
                                         OverrideScope::LiveDictation,
+                                        &vocabulary,
                                     ),
                                     || {
                                         if rm.was_cancelled_since(cancel_generation)
@@ -1519,6 +1540,7 @@ impl ShortcutAction for TranscribeAction {
                                         &transcription,
                                         false,
                                         OverrideScope::LiveDictation,
+                                        &vocabulary,
                                     )
                                     .await;
                                     if given_up {
