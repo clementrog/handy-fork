@@ -22,6 +22,7 @@ mod preview_focus;
 mod preview_panel;
 mod secure_input;
 mod settings;
+mod settings_recovery;
 mod shortcut;
 mod signal_handle;
 mod transcription_coordinator;
