@@ -6,6 +6,7 @@ use crate::audio_toolkit::{
     },
     AudioRecorder, SileroVad, VadPolicy, VoiceActivityDetector,
 };
+use crate::dictation_environment::{Effects, OutputEffect, RecordingEnvironment, LOWERED_VOLUME};
 use crate::helpers::clamshell;
 use crate::managers::transcription::StreamRouter;
 use crate::settings::{get_settings, write_settings, AppSettings, VadBackend};
@@ -20,7 +21,7 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SILERO_VAD_THRESHOLD: f32 = 0.3;
 const EARSHOT_VAD_THRESHOLD: f32 = 0.5;
 
-fn set_mute(mute: bool) {
+pub(crate) fn set_mute(mute: bool) {
     // Expected behavior:
     // - Windows: works on most systems using standard audio drivers.
     // - Linux: works on many systems (PipeWire, PulseAudio, ALSA),
@@ -116,7 +117,7 @@ fn set_mute(mute: bool) {
 /// error). Callers treat `None` as "unknown" and fall back to unmuting on stop,
 /// so we never strand the user's audio muted.
 #[cfg(target_os = "windows")]
-fn get_mute() -> Option<bool> {
+pub(crate) fn get_mute() -> Option<bool> {
     unsafe {
         use windows::Win32::{
             Media::Audio::{
@@ -143,7 +144,7 @@ fn get_mute() -> Option<bool> {
 }
 
 #[cfg(target_os = "linux")]
-fn get_mute() -> Option<bool> {
+pub(crate) fn get_mute() -> Option<bool> {
     use std::process::Command;
 
     // 1. PipeWire (wpctl): prints "[MUTED]" in the volume line when muted.
@@ -197,7 +198,7 @@ fn get_mute() -> Option<bool> {
 }
 
 #[cfg(target_os = "macos")]
-fn get_mute() -> Option<bool> {
+pub(crate) fn get_mute() -> Option<bool> {
     use std::process::Command;
 
     let out = Command::new("osascript")
@@ -215,7 +216,7 @@ fn get_mute() -> Option<bool> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
-fn get_mute() -> Option<bool> {
+pub(crate) fn get_mute() -> Option<bool> {
     None
 }
 
@@ -224,9 +225,25 @@ fn get_mute() -> Option<bool> {
 /// the system was NOT already muted beforehand. If the prior state was muted,
 /// we leave it muted (the user's own state). If it's unknown (`None`), we
 /// default to unmuting so audio is never left stranded muted by us.
-fn restore_mute(prev_muted: Option<bool>) {
+pub(crate) fn restore_mute(prev_muted: Option<bool>) {
     if prev_muted != Some(true) {
         set_mute(false);
+    }
+}
+
+/// What a recording changes around it, from the settings: `mute_while_recording`
+/// quietens the output (lowered unless `lower_volume_instead_of_mute` is off)
+/// and `pause_media_while_recording` pauses players and the browser.
+fn recording_effects(settings: &AppSettings) -> Effects {
+    Effects {
+        output: settings
+            .mute_while_recording
+            .then_some(if settings.lower_volume_instead_of_mute {
+                OutputEffect::Lower(LOWERED_VOLUME)
+            } else {
+                OutputEffect::Mute
+            }),
+        pause_media: settings.pause_media_while_recording,
     }
 }
 
@@ -245,16 +262,6 @@ pub enum RecordingState {
 pub enum MicrophoneMode {
     AlwaysOn,
     OnDemand,
-}
-
-/// Tracks our forced "mute while recording" so we can restore the user's audio
-/// exactly as it was. `did_mute` is true while our mute is active; `prev_muted`
-/// is the system mute state captured just before we muted, used to decide
-/// whether to unmute on stop (so a system that was already muted stays muted).
-#[derive(Debug, Default, Clone, Copy)]
-struct MuteState {
-    did_mute: bool,
-    prev_muted: Option<bool>,
 }
 
 /// The persisted microphone preference currently in effect. Clamshell and
@@ -407,7 +414,9 @@ pub struct AudioRecordingManager {
     recorder: Arc<Mutex<Option<AudioRecorder>>>,
     is_open: Arc<Mutex<bool>>,
     is_recording: Arc<Mutex<bool>>,
-    mute_state: Arc<Mutex<MuteState>>,
+    /// Mutes or lowers the output and pauses media while recording, on its
+    /// own thread (see `dictation_environment`).
+    environment: RecordingEnvironment,
     close_generation: Arc<AtomicU64>,
     cancel_generation: Arc<AtomicU64>,
     stream_router: Arc<StreamRouter>,
@@ -452,7 +461,11 @@ impl AudioRecordingManager {
             recorder: Arc::new(Mutex::new(None)),
             is_open: Arc::new(Mutex::new(false)),
             is_recording: Arc::new(Mutex::new(false)),
-            mute_state: Arc::new(Mutex::new(MuteState::default())),
+            environment: {
+                let environment = RecordingEnvironment::start_worker();
+                crate::dictation_environment::register_for_exit(&environment);
+                environment
+            },
             close_generation: Arc::new(AtomicU64::new(0)),
             cancel_generation: Arc::new(AtomicU64::new(0)),
             stream_router,
@@ -614,43 +627,30 @@ impl AudioRecordingManager {
 
     /* ---------- microphone life-cycle -------------------------------------- */
 
-    /// Applies mute if mute_while_recording is enabled and stream is open.
-    /// Snapshots the system's prior mute state first so `remove_mute` can
-    /// restore it instead of unconditionally unmuting.
+    /// Mutes or lowers the output and pauses media, as the settings ask, while
+    /// the stream is open. Returns at once: the environment thread does the
+    /// work, and a duplicate or late apply keeps what is already held, so the
+    /// restore never takes our own lowered state as the user's.
     pub fn apply_mute(&self) {
-        let settings = get_settings(&self.app_handle);
-        if !settings.mute_while_recording {
+        let effects = recording_effects(&get_settings(&self.app_handle));
+        if effects.is_empty() {
             return;
         }
-
-        // Lock order: is_open before mute_state (matches stop_microphone_stream).
-        let is_open = self.is_open.lock().unwrap();
-        let mut mute_guard = self.mute_state.lock().unwrap();
-        // Already muted this session — don't re-snapshot, or a duplicate/late
-        // apply would overwrite prev_muted with our own forced-muted state and
-        // strand audio muted on stop.
-        if mute_guard.did_mute {
-            return;
-        }
-        if *is_open {
-            mute_guard.prev_muted = get_mute();
-            set_mute(true);
-            mute_guard.did_mute = true;
-            debug!("Mute applied (prev_muted={:?})", mute_guard.prev_muted);
+        if *self.is_open.lock().unwrap() {
+            self.environment.start(effects);
         }
     }
 
-    /// Removes mute if it was applied, restoring the system's prior mute state
-    /// (a system already muted before recording stays muted).
+    /// Puts the output and media back as they were before recording (a system
+    /// already muted stays muted; a volume the user changed meanwhile is
+    /// kept). Returns once the output is audible again, so a stop chime
+    /// played next is heard; media may still be resuming.
     pub fn remove_mute(&self) {
-        let mut mute_guard = self.mute_state.lock().unwrap();
-        if mute_guard.did_mute {
-            restore_mute(mute_guard.prev_muted);
-            mute_guard.did_mute = false;
-            debug!(
-                "Mute removed (restored prev_muted={:?})",
-                mute_guard.prev_muted
-            );
+        if !self
+            .environment
+            .stop_and_wait_audible(Duration::from_secs(3))
+        {
+            warn!("Output not restored within 3 s of the recording's end");
         }
     }
 
@@ -695,13 +695,7 @@ impl AudioRecordingManager {
 
             // Torn down inline rather than via stop_microphone_stream(), which
             // takes the `is_open` lock we are already holding.
-            {
-                let mut mute_guard = self.mute_state.lock().unwrap();
-                if mute_guard.did_mute {
-                    restore_mute(mute_guard.prev_muted);
-                    mute_guard.did_mute = false;
-                }
-            }
+            self.environment.stop();
             if let Some(rec) = self.recorder.lock().unwrap().as_mut() {
                 let _ = rec.close();
             }
@@ -715,16 +709,10 @@ impl AudioRecordingManager {
         let start_time = Instant::now();
 
         // Don't mute immediately - caller will handle muting after audio feedback.
-        // The previous stream restored audio on close, so did_mute should already
-        // be false here; if it somehow isn't, restore rather than just clearing the
-        // flag, which would strand system audio muted.
-        {
-            let mut mute_guard = self.mute_state.lock().unwrap();
-            if mute_guard.did_mute {
-                restore_mute(mute_guard.prev_muted);
-                mute_guard.did_mute = false;
-            }
-        }
+        // The previous stream restored audio on close, so nothing should be
+        // held here; if something still is, restore it (a no-op otherwise)
+        // rather than strand the output muted or lowered.
+        self.environment.stop();
 
         // Get the selected device from settings, considering clamshell mode.
         // No pre-flight enumeration here: when nothing is configured the
@@ -788,13 +776,7 @@ impl AudioRecordingManager {
             return;
         }
 
-        {
-            let mut mute_guard = self.mute_state.lock().unwrap();
-            if mute_guard.did_mute {
-                restore_mute(mute_guard.prev_muted);
-            }
-            mute_guard.did_mute = false;
-        }
+        self.environment.stop();
 
         if let Some(rec) = self.recorder.lock().unwrap().as_mut() {
             // If still recording, stop first.
@@ -918,13 +900,7 @@ impl AudioRecordingManager {
         }
         warn!("No microphone samples arrived; reopening the stalled capture stream");
 
-        {
-            let mut mute_guard = self.mute_state.lock().unwrap();
-            if mute_guard.did_mute {
-                restore_mute(mute_guard.prev_muted);
-                mute_guard.did_mute = false;
-            }
-        }
+        self.environment.stop();
         {
             // The worker never produced a chunk, so there is nothing to
             // drain; close() tears the stalled stream down without waiting
@@ -1193,6 +1169,11 @@ impl AudioRecordingManager {
 
                 *self.is_recording.lock().unwrap() = false;
 
+                // Put the output and media back now: with an always-on or
+                // lazily closed stream nothing else would until the stream
+                // closes, which left audio muted after a cancel.
+                self.environment.stop();
+
                 // In on-demand mode, close the mic (lazily if the setting is enabled)
                 if matches!(*self.mode.lock().unwrap(), MicrophoneMode::OnDemand) {
                     if get_settings(&self.app_handle).lazy_stream_close {
@@ -1207,5 +1188,40 @@ impl AudioRecordingManager {
             }
             RecordingState::Idle => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::get_default_settings;
+
+    #[test]
+    fn recording_effects_follow_the_settings() {
+        let mut settings = get_default_settings();
+        // A fresh install leaves the output alone but pauses media.
+        assert_eq!(
+            recording_effects(&settings),
+            Effects {
+                output: None,
+                pause_media: true
+            }
+        );
+
+        settings.mute_while_recording = true;
+        assert_eq!(
+            recording_effects(&settings).output,
+            Some(OutputEffect::Lower(LOWERED_VOLUME))
+        );
+
+        settings.lower_volume_instead_of_mute = false;
+        assert_eq!(
+            recording_effects(&settings).output,
+            Some(OutputEffect::Mute)
+        );
+
+        settings.mute_while_recording = false;
+        settings.pause_media_while_recording = false;
+        assert!(recording_effects(&settings).is_empty());
     }
 }
