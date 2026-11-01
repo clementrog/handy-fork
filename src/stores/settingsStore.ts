@@ -182,6 +182,10 @@ const settingUpdaters: {
   },
   filler_word_removal_enabled: (value) =>
     commands.changeFillerWordRemovalEnabledSetting(value as boolean),
+  spoken_formatting_enabled: (value) =>
+    commands.changeSpokenFormattingEnabledSetting(value as boolean),
+  spoken_symbols_enabled: (value) =>
+    commands.changeSpokenSymbolsEnabledSetting(value as boolean),
   show_tray_icon: (value) =>
     commands.changeShowTrayIconSetting(value as boolean),
   transcribe_accelerator: (value) =>

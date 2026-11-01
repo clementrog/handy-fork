@@ -1,6 +1,9 @@
 pub mod audio;
 pub mod constants;
+mod filler_words;
 pub mod lang_id;
+pub mod spoken_formatting;
+pub mod spoken_symbols;
 pub mod text;
 pub mod utils;
 pub mod vad;

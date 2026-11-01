@@ -1,6 +1,6 @@
 use crate::audio_toolkit::{
     apply_custom_words, detect_output_language, normalize_transcription_output,
-    remove_filler_words, OutputLanguageEvidence,
+    remove_filler_words, spoken_formatting, spoken_symbols, OutputLanguageEvidence,
 };
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
@@ -1820,8 +1820,10 @@ fn post_process_transcription_text(
         // consulted when it can change the outcome (built-in gated fillers).
         let output_language = match output_language {
             OutputLanguageEvidence::Unknown
-                if settings.filler_word_removal_enabled
-                    && settings.custom_filler_words.is_none() =>
+                if (settings.filler_word_removal_enabled
+                    && settings.custom_filler_words.is_none())
+                    || settings.spoken_formatting_enabled
+                    || settings.spoken_symbols_enabled =>
             {
                 match detect_output_language(&corrected, supported_languages) {
                     Some(language) => {
@@ -1841,7 +1843,21 @@ fn post_process_transcription_text(
             settings.filler_word_removal_enabled,
         );
 
-        normalize_transcription_output(&without_fillers)
+        let normalized = normalize_transcription_output(&without_fillers);
+
+        // Spoken symbols and formatting run last: the passes above split on
+        // whitespace and would flatten the line breaks formatting writes.
+        let language = output_language.language();
+        let symbolized = if settings.spoken_symbols_enabled {
+            spoken_symbols::apply(&normalized, language)
+        } else {
+            normalized
+        };
+        if settings.spoken_formatting_enabled {
+            spoken_formatting::apply(&symbolized, language)
+        } else {
+            symbolized
+        }
     })
 }
 
@@ -2323,6 +2339,44 @@ mod tests {
 
         assert_eq!(evidence, OutputLanguageEvidence::Unknown);
         assert_eq!(result, "um ok");
+    }
+
+    #[test]
+    fn spoken_formatting_line_breaks_survive_the_whitespace_cleanup() {
+        let settings = AppSettings::default();
+        let french = OutputLanguageEvidence::ModelDetected("fr".to_string());
+        let result = post_process_transcription_text(
+            "Bonjour, euh, Paul. À la ligne. Écris à clement arobase gmail.com.".to_string(),
+            &settings,
+            false,
+            &french,
+            &languages(&["en", "fr"]),
+        );
+        assert_eq!(result, "Bonjour, Paul.\nÉcris à clement@gmail.com.");
+
+        let english = OutputLanguageEvidence::ModelDetected("en".to_string());
+        let result = post_process_transcription_text(
+            "Hi, um, team. New paragraph. Tag it hashtag release.".to_string(),
+            &settings,
+            false,
+            &english,
+            &languages(&["en", "fr"]),
+        );
+        assert_eq!(result, "Hi, team.\n\nTag it #release.");
+
+        let off = AppSettings {
+            spoken_formatting_enabled: false,
+            spoken_symbols_enabled: false,
+            ..Default::default()
+        };
+        let result = post_process_transcription_text(
+            "Tag it hashtag release. New line.".to_string(),
+            &off,
+            false,
+            &english,
+            &languages(&["en", "fr"]),
+        );
+        assert_eq!(result, "Tag it hashtag release. New line.");
     }
 
     #[test]

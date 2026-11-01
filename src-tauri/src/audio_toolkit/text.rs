@@ -1,3 +1,4 @@
+use super::filler_words::Filler;
 use natural::phonetics::soundex;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -285,7 +286,8 @@ pub enum OutputLanguageEvidence {
 }
 
 impl OutputLanguageEvidence {
-    fn language(&self) -> Option<&str> {
+    /// The output language this evidence names, if any.
+    pub fn language(&self) -> Option<&str> {
         match self {
             Self::UserSelected(language)
             | Self::ModelConstrained(language)
@@ -313,9 +315,9 @@ fn gated_filler_words_for_language(lang: &str) -> &'static [&'static str] {
     let base_lang = lang.split(&['-', '_'][..]).next().unwrap_or(lang);
 
     match base_lang {
-        "en" => &["um", "ah", "eh", "ha"],
+        "en" => &["um", "ah", "eh", "ha", "erm", "er"],
         "de" => &["äh", "ähm"],
-        "fr" => &["euh"],
+        "fr" => &["euh", "heu", "hum"],
         _ => &[],
     }
 }
@@ -390,31 +392,39 @@ pub fn remove_filler_words(
         return text.to_string();
     }
 
-    // Build filler patterns from custom list or the built-in tiers
-    let patterns: Vec<Regex> = match custom_filler_words {
+    // Custom list or the built-in tiers. Matching (whole word, lowercase or
+    // first letter capitalised, with its own comma) lives in `filler_words`.
+    // Universal tokens and a user's own list also match in capitals ("UHM");
+    // gated ones are real words elsewhere, so "ER" or "UM" stay.
+    let fillers: Vec<Filler> = match custom_filler_words {
         Some(words) => words
             .iter()
-            .filter_map(|word| Regex::new(&format!(r"(?i)\b{}\b[,.]?", regex::escape(word))).ok())
+            .map(|word| Filler {
+                word: word.trim(),
+                any_case: true,
+            })
             .collect(),
         None => UNIVERSAL_FILLER_WORDS
             .iter()
+            .map(|word| Filler {
+                word,
+                any_case: true,
+            })
             .chain(
                 language
                     .language()
                     .map(gated_filler_words_for_language)
-                    .unwrap_or_default(),
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|word| Filler {
+                        word,
+                        any_case: false,
+                    }),
             )
-            .map(|word| Regex::new(&format!(r"(?i)\b{}\b[,.]?", regex::escape(word))).unwrap())
             .collect(),
     };
 
-    // Remove filler words
-    let mut filtered = text.to_string();
-    for pattern in &patterns {
-        filtered = pattern.replace_all(&filtered, "").to_string();
-    }
-
-    filtered
+    super::filler_words::apply(text, &fillers)
 }
 
 /// Applies non-filler transcription cleanup.
@@ -506,7 +516,8 @@ mod tests {
     fn test_filter_filler_words_case_insensitive() {
         let text = "UHM this is UH a test";
         let result = filter_transcription_output(text, "en", &None);
-        assert_eq!(result, "this is a test");
+        // The leading filler hands its capital on.
+        assert_eq!(result, "This is a test");
     }
 
     #[test]
@@ -534,7 +545,8 @@ mod tests {
     fn test_filter_combined() {
         let text = "  Uhm, so I was, uh, thinking about this  ";
         let result = filter_transcription_output(text, "en", &None);
-        assert_eq!(result, "so I was, thinking about this");
+        // The leading filler hands its capital on.
+        assert_eq!(result, "So I was, thinking about this");
     }
 
     #[test]
