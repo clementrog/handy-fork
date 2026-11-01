@@ -1,0 +1,26 @@
+[
+  {
+    "heard": "Penny Line",
+    "replacement": "Pennylane",
+    "languages": ["fr"],
+    "model_family": "whisper",
+    "scope": "dictation",
+    "status": "approved"
+  },
+  {
+    "heard": "Ghosty",
+    "replacement": "Ghostty",
+    "languages": ["en"],
+    "model_family": "whisper",
+    "scope": "dictation",
+    "status": "approved"
+  },
+  {
+    "heard": "chat gpt",
+    "replacement": "ChatGPT",
+    "languages": ["en"],
+    "model_family": "whisper",
+    "scope": "dictation",
+    "status": "approved"
+  }
+]
