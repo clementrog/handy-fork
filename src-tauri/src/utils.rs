@@ -99,6 +99,10 @@ pub(crate) fn cancel_pipeline_cleanup(app: &AppHandle) {
         audio_manager.cancel_recording();
     }
 
+    // A recording cancelled before its stop still holds the Mac awake; a
+    // stopped one's pipeline owns its hold and lets go when it returns.
+    drop(crate::idle_sleep::take_recording_hold());
+
     let tm = app.try_state::<Arc<TranscriptionManager>>();
 
     // Abandon any live streaming transcription

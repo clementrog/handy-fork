@@ -21,7 +21,7 @@ use log::{debug, error, info, warn};
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::Manager;
@@ -110,6 +110,56 @@ static WARM_UP_ANSWERED: AtomicU64 = AtomicU64::new(0);
 /// the server has answered since.
 fn server_still_cold(since_stop: Duration, warm_up: u64, answered: u64) -> bool {
     since_stop >= COLD_SERVER_WAIT && answered < warm_up
+}
+
+/// Whether a stopped dictation is still being transcribed or rewritten, so the
+/// cancel shortcut can still drop it before anything is pasted or saved.
+static PIPELINE_CANCELLABLE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn pipeline_cancellable() -> bool {
+    PIPELINE_CANCELLABLE.load(Ordering::Acquire)
+}
+
+/// Keeps the cancel shortcut live from the stop until the result is about to
+/// be delivered (or the pipeline ends), so Escape pressed after the key is
+/// released still drops the dictation being transcribed or rewritten.
+///
+/// Closed before the pipeline reports finished: the coordinator may start the
+/// next recording at once, and that recording registers cancel again, so the
+/// removal here is done before returning rather than in a task that could land
+/// after the new registration.
+struct CancelWindow {
+    app: Option<AppHandle>,
+}
+impl CancelWindow {
+    fn open(app: &AppHandle) -> Self {
+        PIPELINE_CANCELLABLE.store(true, Ordering::Release);
+        Self {
+            app: Some(app.clone()),
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(app) = self.app.take() {
+            PIPELINE_CANCELLABLE.store(false, Ordering::Release);
+            shortcut::unregister_cancel_shortcut_now(&app);
+        }
+    }
+}
+impl Drop for CancelWindow {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A cancelled dictation keeps no audio: without a history row nothing would
+/// ever clean its WAV up.
+fn discard_cancelled_wav(path: &std::path::Path, saved: bool) {
+    if saved {
+        if let Err(e) = std::fs::remove_file(path) {
+            warn!("Could not remove the cancelled recording {:?}: {}", path, e);
+        }
+    }
 }
 
 /// Opens the window in which a rewrite can be skipped, and closes it when the
@@ -1162,6 +1212,8 @@ impl ShortcutAction for TranscribeAction {
         if recording_error.is_none() {
             // Dynamically register the cancel shortcut in a separate task to avoid deadlock
             shortcut::register_cancel_shortcut(app);
+            // Keep the Mac awake until this dictation is pasted or cancelled.
+            crate::idle_sleep::hold_for_recording();
         } else {
             // Starting failed (for example due to blocked microphone permissions).
             // Revert UI state so we don't stay stuck in the recording overlay.
@@ -1207,8 +1259,11 @@ impl ShortcutAction for TranscribeAction {
         app.state::<Arc<AudioRecordingManager>>()
             .invalidate_recording_readiness();
 
-        // Unregister the cancel shortcut when transcription stops
-        shortcut::unregister_cancel_shortcut(app);
+        // The cancel shortcut stays registered while the dictation is
+        // transcribed and rewritten (see `CancelWindow`), so Escape still drops
+        // it after the key is released.
+        let cancel_window = CancelWindow::open(app);
+        let sleep_hold = crate::idle_sleep::take_recording_hold();
 
         let stop_time = Instant::now();
         debug!("TranscribeAction::stop called for binding: {}", binding_id);
@@ -1253,6 +1308,11 @@ impl ShortcutAction for TranscribeAction {
             // Declared after the finish guard, so it closes before the
             // coordinator learns the pipeline is free for the next dictation.
             let _rewrite_window = post_process.then(RewriteWindow::open);
+            // Rebound here, after the finish guard, for the same reason: as
+            // captures they would drop only after it, when the next recording
+            // may already own the cancel shortcut and its own sleep hold.
+            let mut cancel_window = cancel_window;
+            let _sleep_hold = sleep_hold;
             let warm_up = WARM_UP_SENT.load(Ordering::Acquire);
             debug!(
                 "Starting async transcription task for binding: {}",
@@ -1347,6 +1407,7 @@ impl ShortcutAction for TranscribeAction {
 
                     if rm.was_cancelled_since(cancel_generation) {
                         debug!("Transcription operation cancelled before output handling");
+                        discard_cancelled_wav(&wav_path_for_verify, wav_saved);
                         utils::hide_recording_overlay(&ah);
                         set_tray_state(&ah, TrayIconState::Idle);
                         return;
@@ -1470,6 +1531,7 @@ impl ShortcutAction for TranscribeAction {
                                     debug!(
                                         "Transcription operation cancelled during output handling"
                                     );
+                                    discard_cancelled_wav(&wav_path_for_verify, wav_saved);
                                     utils::hide_recording_overlay(&ah);
                                     set_tray_state(&ah, TrayIconState::Idle);
                                     return;
@@ -1478,10 +1540,14 @@ impl ShortcutAction for TranscribeAction {
 
                             if rm.was_cancelled_since(cancel_generation) {
                                 debug!("Transcription operation cancelled before paste");
+                                discard_cancelled_wav(&wav_path_for_verify, wav_saved);
                                 utils::hide_recording_overlay(&ah);
                                 set_tray_state(&ah, TrayIconState::Idle);
                                 return;
                             }
+                            // The text is about to be delivered: from here on
+                            // Escape belongs to the app the user is in again.
+                            cancel_window.close();
 
                             if post_process && !rewrite_skipped {
                                 crate::dictation_timing::mark("cleanup");
@@ -1617,6 +1683,7 @@ impl ShortcutAction for TranscribeAction {
                                 debug!(
                                     "Transcription operation cancelled after transcription error"
                                 );
+                                discard_cancelled_wav(&wav_path_for_verify, wav_saved);
                                 utils::hide_recording_overlay(&ah);
                                 set_tray_state(&ah, TrayIconState::Idle);
                                 return;

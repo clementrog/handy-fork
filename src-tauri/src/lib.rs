@@ -10,6 +10,7 @@ mod clipboard;
 mod commands;
 mod dictation_timing;
 mod helpers;
+mod idle_sleep;
 mod input;
 mod live_transcription;
 mod llm_client;

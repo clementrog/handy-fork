@@ -95,6 +95,25 @@ pub fn unregister_cancel_shortcut(app: &AppHandle) {
     }
 }
 
+/// Like [`unregister_cancel_shortcut`], but the Tauri removal is done before
+/// returning. Used when a dictation's pipeline lets go of cancel: the next
+/// recording may register it again right after, and an asynchronous removal
+/// could land after that registration and take it away. Must not be called
+/// from inside a shortcut callback (the reason the async variant exists).
+pub fn unregister_cancel_shortcut_now(app: &AppHandle) {
+    crate::secure_input::unregister_cancel_fallback(app);
+
+    let settings = get_settings(app);
+    match settings.keyboard_implementation {
+        KeyboardImplementation::Tauri => {
+            if let Err(e) = tauri_impl::cleanup_active_cancel(app) {
+                debug!("Cancel shortcut removal: {}", e);
+            }
+        }
+        KeyboardImplementation::HandyKeys => handy_keys::unregister_cancel_shortcut(app),
+    }
+}
+
 /// Register a shortcut using the appropriate implementation.
 ///
 /// An empty `current_binding` is the valid "intentionally unbound" state (e.g.
