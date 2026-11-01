@@ -40,8 +40,8 @@ pub struct VocabularySnapshot {
     manual: Vec<String>,
     terms: Vec<String>,
     rules: Vec<Correction>,
-    // Filled once with the loaded Whisper model's tokenizer, before ASR. Mode 1
-    // consumes precisely that selection. The candidate set never changes mid-run.
+    // Filled once with the loaded Whisper model's tokenizer, before ASR.
+    // Mode 1 always uses the full frozen terms, independent of ASR packing.
     packed: OnceLock<Vec<String>>,
 }
 
@@ -145,8 +145,7 @@ impl VocabularySnapshot {
         {
             return prompt.into();
         }
-        let terms = self.packed.get().unwrap_or(&self.terms);
-        let data = serde_json::to_string(terms).unwrap_or_else(|_| "[]".into());
+        let data = serde_json::to_string(&self.terms).unwrap_or_else(|_| "[]".into());
         prompt.replace("${vocabulary}", &data)
     }
 }
@@ -279,14 +278,26 @@ mod tests {
     #[test]
     fn mode1_cloud_filter_and_frozen_selection() {
         let snapshot = VocabularySnapshot::merge(None, &strings(&["Nebula", "Orbit Desk"]), &[]);
-        snapshot.packed.set(strings(&["Orbit Desk"])).unwrap();
-        let local = snapshot.mode1_prompt(
+        let warm_up = snapshot.mode1_prompt(
             "Names: ${vocabulary}",
             "mode1_cleanup",
             "custom",
             "http://127.0.0.1:8080/v1",
         );
-        assert_eq!(local, "Names: [\"Orbit Desk\"]");
+        // A deterministic tokenizer budget drops the first name from ASR only.
+        let packed = pack(&snapshot.terms, |text| -> Result<usize, ()> {
+            Ok(text.split(", ").count() * WHISPER_PROMPT_TOKENS)
+        });
+        assert_eq!(packed, strings(&["Orbit Desk"]));
+        snapshot.packed.set(packed).unwrap();
+        let real_request = snapshot.mode1_prompt(
+            "Names: ${vocabulary}",
+            "mode1_cleanup",
+            "custom",
+            "http://127.0.0.1:8080/v1",
+        );
+        assert_eq!(warm_up, "Names: [\"Nebula\",\"Orbit Desk\"]");
+        assert_eq!(warm_up, real_request);
         for (id, provider, url) in [
             ("mode1_cleanup", "anthropic", "http://localhost:8080"),
             ("mode1_cleanup", "custom", "https://api.example.test"),
