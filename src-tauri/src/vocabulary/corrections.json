@@ -1,7 +1,26 @@
 [
-  {"heard":"Penny Line","replacement":"Pennylane","languages":["fr","en"],"model_family":"whisper","scope":"dictation","status":"approved"},
-  {"heard":"PennyLine","replacement":"Pennylane","languages":["fr","en"],"model_family":"whisper","scope":"dictation","status":"approved"},
-  {"heard":"Ghosty","replacement":"Ghostty","languages":["fr","en"],"model_family":"whisper","scope":"dictation","status":"approved"},
-  {"heard":"chat gpt","replacement":"ChatGPT","languages":["fr","en"],"model_family":"whisper","scope":"dictation","status":"approved"},
-  {"heard":"Clapp","replacement":"Claap","languages":["fr","en"],"model_family":"whisper","scope":"dictation","status":"approved"}
+  {
+    "heard": "Penny Line",
+    "replacement": "Pennylane",
+    "languages": ["fr"],
+    "model_family": "whisper",
+    "scope": "dictation",
+    "status": "approved"
+  },
+  {
+    "heard": "Ghosty",
+    "replacement": "Ghostty",
+    "languages": ["en"],
+    "model_family": "whisper",
+    "scope": "dictation",
+    "status": "approved"
+  },
+  {
+    "heard": "chat gpt",
+    "replacement": "ChatGPT",
+    "languages": ["en"],
+    "model_family": "whisper",
+    "scope": "dictation",
+    "status": "approved"
+  }
 ]
