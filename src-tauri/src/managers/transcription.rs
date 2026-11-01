@@ -1118,13 +1118,14 @@ impl TranscriptionManager {
         }
     }
 
-    /// Freeze manual and cached shared vocabulary before capture begins.
-    pub fn begin_recording_vocabulary(&self, settings: &AppSettings) {
+    /// Freeze vocabulary before capture, sharing the same snapshot with warm-up and ASR.
+    pub fn begin_recording_vocabulary(&self, settings: &AppSettings) -> Arc<VocabularySnapshot> {
         let snapshot = self.capture_vocabulary(settings);
         *self
             .recording_vocabulary
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(snapshot);
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(&snapshot));
+        snapshot
     }
 
     pub fn capture_vocabulary(&self, settings: &AppSettings) -> Arc<VocabularySnapshot> {

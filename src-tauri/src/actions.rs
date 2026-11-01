@@ -15,6 +15,7 @@ use crate::tray::{set_tray_state, TrayIconState};
 use crate::utils::{
     self, show_processing_overlay, show_recording_overlay, show_transcribing_overlay,
 };
+use crate::vocabulary::VocabularySnapshot;
 use crate::TranscriptionCoordinator;
 use ferrous_opencc::{config::BuiltinConfig, OpenCC};
 use log::{debug, error, info, warn};
@@ -401,7 +402,7 @@ fn settings_with_bound_routing(app: &AppHandle) -> AppSettings {
 /// it: when it has not finished by the time the dictation stops, the real
 /// request simply queues behind it and pays what is left of the cost, up to
 /// `COLD_SERVER_WAIT`.
-fn warm_up_post_processing(app: &AppHandle) {
+fn warm_up_post_processing(app: &AppHandle, vocabulary: &VocabularySnapshot) {
     WARM_UP_SENT.store(0, Ordering::Release);
     let settings = settings_with_bound_routing(app);
 
@@ -423,7 +424,7 @@ fn warm_up_post_processing(app: &AppHandle) {
         .post_process_selected_prompt_id
         .as_ref()
         .and_then(|id| settings.post_process_prompts.iter().find(|p| &p.id == id))
-        .map(|p| p.prompt.clone())
+        .map(|p| vocabulary.mode1_prompt(&p.prompt, &p.id, &provider.id, &provider.base_url))
         .filter(|prompt| !prompt.trim().is_empty())
     else {
         return;
@@ -1042,7 +1043,7 @@ impl ShortcutAction for TranscribeAction {
         let plan_started = Instant::now();
         let settings = get_settings(app);
         let is_always_on = settings.always_on_microphone;
-        tm.begin_recording_vocabulary(&settings);
+        let vocabulary = tm.begin_recording_vocabulary(&settings);
 
         let selected_model_info = app
             .state::<Arc<ModelManager>>()
@@ -1116,7 +1117,7 @@ impl ShortcutAction for TranscribeAction {
                 // Only once the microphone is opening, so the warm-up can never
                 // sit ahead of capture.
                 if self.post_process {
-                    warm_up_post_processing(app);
+                    warm_up_post_processing(app, &vocabulary);
                 }
                 debug!(
                     "Recording request accepted in {:?}; waiting for first microphone samples",

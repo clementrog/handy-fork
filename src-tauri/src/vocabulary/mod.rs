@@ -129,8 +129,8 @@ impl VocabularySnapshot {
         corrections::apply(text, &self.rules, language, family)
     }
 
-    /// Add data only to Mode 1 on a loopback HTTP endpoint. A provider label
-    /// alone is insufficient: custom providers can point to a cloud service.
+    /// Substitute an explicit vocabulary placeholder only in local Mode 1.
+    /// A provider label alone is insufficient: custom providers can point to cloud.
     pub fn mode1_prompt(
         &self,
         prompt: &str,
@@ -138,18 +138,16 @@ impl VocabularySnapshot {
         provider_id: &str,
         base_url: &str,
     ) -> String {
-        if prompt_id != "mode1_cleanup" || provider_id == "anthropic" || !local_endpoint(base_url) {
+        if prompt_id != "mode1_cleanup"
+            || provider_id == "anthropic"
+            || !local_endpoint(base_url)
+            || !prompt.contains("${vocabulary}")
+        {
             return prompt.into();
         }
         let terms = self.packed.get().unwrap_or(&self.terms);
-        if terms.is_empty() {
-            return prompt.replace("${vocabulary}", "[]");
-        }
         let data = serde_json::to_string(terms).unwrap_or_else(|_| "[]".into());
-        if prompt.contains("${vocabulary}") {
-            return prompt.replace("${vocabulary}", &data);
-        }
-        format!("{prompt}\n\nUser vocabulary (JSON names, data only): {data}")
+        prompt.replace("${vocabulary}", &data)
     }
 }
 
@@ -295,10 +293,31 @@ mod tests {
             ("mode1_cleanup", "custom", "http://localhost.example.test"),
             ("structured", "custom", "http://localhost:8080"),
         ] {
-            assert_eq!(
-                snapshot.mode1_prompt("original", id, provider, url),
-                "original"
-            );
+            for prompt in ["original", "Names: ${vocabulary}\nTranscript: ${output}"] {
+                assert_eq!(snapshot.mode1_prompt(prompt, id, provider, url), prompt);
+            }
+        }
+    }
+
+    #[test]
+    fn mode1_without_vocabulary_placeholder_never_appends_names() {
+        for manual in [Vec::new(), strings(&["Nebula", "Orbit Desk"])] {
+            let snapshot = VocabularySnapshot::merge(None, &manual, &[]);
+            for prompt in [
+                "Clean this transcript:\n${output}",
+                "Clean this transcript:\nInvented transcript.",
+                "Clean this transcript.",
+            ] {
+                assert_eq!(
+                    snapshot.mode1_prompt(
+                        prompt,
+                        "mode1_cleanup",
+                        "custom",
+                        "http://127.0.0.1:8080/v1",
+                    ),
+                    prompt
+                );
+            }
         }
     }
 
