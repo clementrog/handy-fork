@@ -400,6 +400,14 @@
       "fillerWordRemoval": {
         "title": "Supprimer les mots de remplissage",
         "description": "Supprime les hésitations courantes des transcriptions. Désactivez cette option pour les conserver."
+      },
+      "spokenFormatting": {
+        "title": "Mise en forme dictée",
+        "description": "Dire « à la ligne », « nouveau paragraphe », « ouvrez les guillemets » ou « fermez les guillemets » insère le retour à la ligne ou les guillemets."
+      },
+      "spokenSymbols": {
+        "title": "Symboles dictés",
+        "description": "Dire le nom d'un symbole l'écrit : « hashtag lancement » devient #lancement, « clement arobase gmail » devient clement@gmail et « tiret du bas » devient _."
       }
     },
     "postProcessing": {

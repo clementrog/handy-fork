@@ -497,6 +497,14 @@ pub struct AppSettings {
     pub external_script_path: Option<String>,
     #[serde(default = "default_filler_word_removal_enabled")]
     pub filler_word_removal_enabled: bool,
+    /// Spoken commands ("new line", "à la ligne", "open quote") become line
+    /// breaks and quotation marks.
+    #[serde(default = "default_spoken_formatting_enabled")]
+    pub spoken_formatting_enabled: bool,
+    /// Spoken symbol names ("hashtag", "underscore", "arobase") become the
+    /// characters.
+    #[serde(default = "default_spoken_symbols_enabled")]
+    pub spoken_symbols_enabled: bool,
     #[serde(default)]
     pub custom_filler_words: Option<Vec<String>>,
     #[serde(default)]
@@ -688,6 +696,14 @@ fn default_vad_enabled() -> bool {
 }
 
 fn default_filler_word_removal_enabled() -> bool {
+    true
+}
+
+fn default_spoken_formatting_enabled() -> bool {
+    true
+}
+
+fn default_spoken_symbols_enabled() -> bool {
     true
 }
 
@@ -1070,6 +1086,8 @@ pub fn get_default_settings() -> AppSettings {
         typing_tool: default_typing_tool(),
         external_script_path: None,
         filler_word_removal_enabled: default_filler_word_removal_enabled(),
+        spoken_formatting_enabled: default_spoken_formatting_enabled(),
+        spoken_symbols_enabled: default_spoken_symbols_enabled(),
         custom_filler_words: None,
         transcribe_accelerator: TranscribeAcceleratorSetting::default(),
         ort_accelerator: OrtAcceleratorSetting::default(),
@@ -1381,6 +1399,8 @@ mod tests {
         assert_eq!(settings.hold_threshold_ms, default_hold_threshold_ms());
         assert!(!settings.audio_feedback);
         assert!(settings.filler_word_removal_enabled);
+        assert!(settings.spoken_formatting_enabled);
+        assert!(settings.spoken_symbols_enabled);
         // Bindings default to empty; the load path merges the real defaults in.
         assert!(settings.bindings.is_empty());
     }
