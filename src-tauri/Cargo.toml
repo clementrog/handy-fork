@@ -161,6 +161,13 @@ objc2-app-kit = { version = "0.3", features = [
     "NSScreen",
 ] }
 objc2-service-management = "0.3.2"
+# Lowering output and pausing media while recording, and listing the apps
+# that hold the microphone (adapted from Hex). Already in the tree via cpal.
+objc2-core-audio = "0.3.2"
+objc2-core-audio-types = "0.3.2"
+objc2-core-foundation = "0.3.2"
+block2 = "0.6.2"
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk-layer-shell = { version = "0.8", features = ["v0_6"] }

@@ -469,6 +469,15 @@ pub struct AppSettings {
     pub post_process_selected_prompt_id: Option<String>,
     #[serde(default)]
     pub mute_while_recording: bool,
+    /// With `mute_while_recording` on: lower the output to a fifth of its
+    /// volume (each channel, with a ramp) instead of muting it. macOS only;
+    /// other platforms and outputs without a settable volume still mute.
+    #[serde(default = "default_lower_volume_instead_of_mute")]
+    pub lower_volume_instead_of_mute: bool,
+    /// Pause Music, Spotify, VLC and a playing browser while recording, and
+    /// play them again afterwards only if Handy paused them. macOS only.
+    #[serde(default = "default_pause_media_while_recording")]
+    pub pause_media_while_recording: bool,
     #[serde(default)]
     pub append_trailing_space: bool,
     #[serde(default = "default_app_language")]
@@ -659,6 +668,14 @@ fn default_start_hidden() -> bool {
 
 fn default_autostart_enabled() -> bool {
     false
+}
+
+fn default_lower_volume_instead_of_mute() -> bool {
+    true
+}
+
+fn default_pause_media_while_recording() -> bool {
+    true
 }
 
 fn default_update_checks_enabled() -> bool {
@@ -1074,6 +1091,8 @@ pub fn get_default_settings() -> AppSettings {
         post_process_prompts: default_post_process_prompts(),
         post_process_selected_prompt_id: None,
         mute_while_recording: false,
+        lower_volume_instead_of_mute: default_lower_volume_instead_of_mute(),
+        pause_media_while_recording: default_pause_media_while_recording(),
         append_trailing_space: false,
         app_language: default_app_language(),
         theme: default_theme(),

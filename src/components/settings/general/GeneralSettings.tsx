@@ -11,12 +11,17 @@ import { AudioFeedback } from "../AudioFeedback";
 import { useSettings } from "../../../hooks/useSettings";
 import { VolumeSlider } from "../VolumeSlider";
 import { MuteWhileRecording } from "../MuteWhileRecording";
+import {
+  LowerVolumeInsteadOfMute,
+  PauseMediaWhileRecording,
+} from "../RecordingAudioSettings";
 import { ModelSettingsCard } from "./ModelSettingsCard";
 
 export const GeneralSettings: React.FC = () => {
   const { t } = useTranslation();
   const { audioFeedbackEnabled } = useSettings();
   const isLinux = type() === "linux";
+  const isMacOS = type() === "macos";
   return (
     <div className="max-w-3xl w-full mx-auto space-y-6">
       <SettingsGroup title={t("settings.general.title")}>
@@ -30,6 +35,19 @@ export const GeneralSettings: React.FC = () => {
         <MicrophoneSelector descriptionMode="tooltip" grouped={true} />
         <ChannelSelector descriptionMode="tooltip" grouped={true} />
         <MuteWhileRecording descriptionMode="tooltip" grouped={true} />
+        {/* Lowering and pausing are macOS-only; elsewhere the output mutes. */}
+        {isMacOS && (
+          <>
+            <LowerVolumeInsteadOfMute
+              descriptionMode="tooltip"
+              grouped={true}
+            />
+            <PauseMediaWhileRecording
+              descriptionMode="tooltip"
+              grouped={true}
+            />
+          </>
+        )}
         <AudioFeedback descriptionMode="tooltip" grouped={true} />
         <OutputDeviceSelector
           descriptionMode="tooltip"

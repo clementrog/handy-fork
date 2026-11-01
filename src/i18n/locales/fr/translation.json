@@ -257,6 +257,21 @@
       "volume": {
         "title": "Volume",
         "description": "Ajuster le volume du signal sonore"
+      },
+      "lowerVolumeInsteadOfMute": {
+        "label": "Baisser au lieu de couper",
+        "description": "Pendant l'enregistrement, baisser le son du système au cinquième de son volume au lieu de le couper, pour qu'un appel ou de la musique reste audible en fond"
+      },
+      "pauseMediaWhileRecording": {
+        "label": "Mettre les médias en pause pendant l'enregistrement",
+        "description": "Mettre en pause Musique, Spotify, VLC ou un navigateur qui joue du son pendant la dictée, puis les relancer si Handy les a mis en pause. macOS demande une fois par app l'autorisation de la contrôler"
+      },
+      "browserPause": {
+        "title": "Mettre aussi le navigateur en pause",
+        "description": "Pour mettre un navigateur en pause, Handy écoute son niveau sonore (sans jamais l'enregistrer) pour vérifier que la pause a marché. Il faut l'autorisation macOS Enregistrement de l'audio du système",
+        "allow": "Autoriser",
+        "granted": "Autorisé",
+        "denied": "Activez Handy dans Réglages Système › Confidentialité et sécurité › Enregistrement de l'écran et de l'audio du système"
       }
     },
     "advanced": {

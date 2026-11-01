@@ -1448,6 +1448,47 @@ pub fn change_mute_while_recording_setting(app: AppHandle, enabled: bool) -> Res
 
 #[tauri::command]
 #[specta::specta]
+pub fn change_lower_volume_instead_of_mute_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.lower_volume_instead_of_mute = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_pause_media_while_recording_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut settings = settings::get_settings(&app);
+    settings.pause_media_while_recording = enabled;
+    settings::write_settings(&app, settings);
+    Ok(())
+}
+
+/// Whether the browser can be paused while recording: "granted", "denied",
+/// "not_determined", "unknown" or "unsupported". Pausing a browser needs the
+/// macOS System Audio Recording consent, to hear that the pause worked.
+#[tauri::command]
+#[specta::specta]
+pub fn get_browser_pause_permission() -> String {
+    crate::dictation_environment::browser_pause_permission().to_string()
+}
+
+/// Shows the macOS System Audio Recording prompt, from a click in settings
+/// (never during a dictation). Returns whether the prompt was shown.
+#[tauri::command]
+#[specta::specta]
+pub fn request_browser_pause_permission() -> bool {
+    crate::dictation_environment::request_browser_pause_permission()
+}
+
+#[tauri::command]
+#[specta::specta]
 pub fn change_append_trailing_space_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
     let mut settings = settings::get_settings(&app);
     settings.append_trailing_space = enabled;

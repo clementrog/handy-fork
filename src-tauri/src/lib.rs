@@ -8,6 +8,7 @@ mod catalog;
 pub mod cli;
 mod clipboard;
 mod commands;
+mod dictation_environment;
 mod dictation_timing;
 mod helpers;
 mod idle_sleep;
@@ -16,6 +17,7 @@ mod live_transcription;
 mod llm_client;
 mod managers;
 mod memory;
+mod microphone_activity;
 mod overlay;
 mod paste_tx;
 pub mod portable;
@@ -661,6 +663,12 @@ pub fn run(cli_args: CliArgs) {
     // Detect portable mode before anything else
     portable::init();
 
+    // `--microphone-apps`: a read-only report for a check before a test
+    // recording. It needs no app, window or settings, so answer before Tauri.
+    if cli_args.microphone_apps {
+        std::process::exit(microphone_activity::print_report(cli_args.json));
+    }
+
     // Parse console logging directives from RUST_LOG, falling back to info-level logging
     // when the variable is unset
     let console_filter = build_console_filter();
@@ -709,6 +717,10 @@ pub fn run(cli_args: CliArgs) {
             shortcut::suspend_all_bindings,
             shortcut::resume_all_bindings,
             shortcut::change_mute_while_recording_setting,
+            shortcut::change_lower_volume_instead_of_mute_setting,
+            shortcut::change_pause_media_while_recording_setting,
+            shortcut::get_browser_pause_permission,
+            shortcut::request_browser_pause_permission,
             shortcut::change_append_trailing_space_setting,
             shortcut::change_lazy_stream_close_setting,
             shortcut::change_vad_enabled_setting,
@@ -1132,6 +1144,9 @@ pub fn run(cli_args: CliArgs) {
         }
         // Teardown transcribe.cpp before exit
         tauri::RunEvent::Exit => {
+            // Put back a lowered or muted output and paused media first: a
+            // quit mid-recording would otherwise leave them that way.
+            dictation_environment::restore_before_exit();
             if let Some(tm) = app.try_state::<Arc<TranscriptionManager>>() {
                 let _ = tm.unload_model();
             }

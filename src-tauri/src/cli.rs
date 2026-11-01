@@ -78,7 +78,14 @@ pub struct CliArgs {
     #[arg(long, value_name = "N")]
     pub repeat: Option<usize>,
 
-    /// Emit --transcribe-file results as JSON.
+    /// Print which apps hold the microphone and which play sound right now,
+    /// and the output device, then exit. Read-only (macOS): run it before a
+    /// test recording to see whether a call or music would be muted or
+    /// paused. Honors --json.
+    #[arg(long)]
+    pub microphone_apps: bool,
+
+    /// Emit --transcribe-file (or --list-models, --microphone-apps) results as JSON.
     #[arg(long)]
     pub json: bool,
 }
