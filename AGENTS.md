@@ -226,7 +226,7 @@ Notes for agents working on Clément's fork. Upstream's sections above stay as t
 
 - Remotes: `origin` is upstream cjpais/Handy, never push there; `myfork` is his fork
 - Build with `HANDY_NO_APPLE_INTELLIGENCE=1 CMAKE_POLICY_VERSION_MINIMUM=3.5 bun run tauri build`, then run `bash scripts/setup-local-signing.sh` before launching. `paste_method` must stay `ctrl_v`
-- Keep the installed app and any fork binary on the same settings schema. An older app silently resets `settings_store.json` (prompts, dictionary, provider) after a newer build migrated it
+- Keep the installed app and any fork binary on the same settings schema. Builds older than the settings-recovery change (`src-tauri/src/settings_recovery.rs`) can still reset `settings_store.json` (prompts, dictionary, provider) after a newer build migrated it. Builds from then on reset only the value they can't read, keep keys a newer build wrote, and copy an unreadable file to `settings_store.json.unreadable-<hash>` before replacing it
 - Quit Handy before editing `~/Library/Application Support/com.pais.handy/settings_store.json`: it flushes settings on exit and can overwrite the edit
 - Never use the `handy_keys` keyboard backend: its session-wide event tap froze every key and click on the Mac. Use `tauri`. The setting is nested: `settings.keyboard_implementation`
 - His lid is always closed, so the built-in microphone gives only zeros. A silent recording is not a lost permission: never run `tccutil reset` on that alone. Check the default input and `ioreg -r -k AppleClamshellState` first
