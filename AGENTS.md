@@ -280,3 +280,6 @@ Notes for agents working on Clément's fork. Upstream's sections above stay as t
 - An older app build rejects `--pressed-at` and the `"notch"` overlay value. Before rolling the app back, put back `~/handy-modes`, `~/.hammerspoon/init.lua` and `overlay_position`
 - The Handy log is not reset on launch: never baseline a log watcher on a count of 0
 - Capture only the panel window when taking a screenshot: the rest of his screen holds unrelated work
+- Cohere Transcribe 2 (2B and Nano) came with upstream v0.10.3. On his corpus (2026-12-09, `~/.cache/cohere-check/handy_score.py`) Cohere 2B was 11.6% word error against 12.2% for Whisper turbo, decoded about twice as fast, and never turned his English into French. Keep its language on auto: Handy's detector added time for nothing and a fixed language did worse on short clips
+- This fork never sound-matches dictionary words into the transcript (upstream does it for models that take no vocabulary, such as Cohere): it turned "qu'on" into "Qwen". Names go to models as vocabulary, then through the shared corrections and Mode 1
+- Dictation failures show the notch's one-line message; upstream's notices are raised without the overlay so the two don't stack. The cancel key keeps the fork's per-backend registration, not upstream's reconcile
