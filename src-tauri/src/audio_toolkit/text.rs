@@ -278,6 +278,8 @@ pub enum OutputLanguageEvidence {
     /// The transcription model itself identified the language (audio-based
     /// LID, e.g. Whisper in auto mode).
     ModelDetected(String),
+    /// Handy's spoken-language detector picked it, and the model ran with it.
+    Detected(String),
     /// Detected from the transcribed text with high confidence, constrained to
     /// the model's supported languages. Weakest accepted evidence.
     TextDetected(String),
@@ -292,6 +294,7 @@ impl OutputLanguageEvidence {
             Self::UserSelected(language)
             | Self::ModelConstrained(language)
             | Self::ModelDetected(language)
+            | Self::Detected(language)
             | Self::TextDetected(language) => Some(language),
             Self::TranslatedToEnglish => Some("en"),
             Self::Unknown => None,
@@ -315,7 +318,7 @@ fn gated_filler_words_for_language(lang: &str) -> &'static [&'static str] {
     let base_lang = lang.split(&['-', '_'][..]).next().unwrap_or(lang);
 
     match base_lang {
-        "en" => &["um", "ah", "eh", "ha", "erm", "er"],
+        "en" => &["um", "ah", "eh", "erm", "er"],
         "de" => &["äh", "ähm"],
         "fr" => &["euh", "heu", "hum"],
         _ => &[],
@@ -545,8 +548,20 @@ mod tests {
     fn test_filter_combined() {
         let text = "  Uhm, so I was, uh, thinking about this  ";
         let result = filter_transcription_output(text, "en", &None);
-        // The leading filler hands its capital on.
         assert_eq!(result, "So I was, thinking about this");
+    }
+
+    #[test]
+    fn test_filter_leading_filler_keeps_sentence_capital() {
+        let result = filter_transcription_output("Um, so I think we should ship it.", "en", &None);
+        assert_eq!(result, "So I think we should ship it.");
+
+        let result = filter_transcription_output("That works. Um, let me check.", "en", &None);
+        assert_eq!(result, "That works. Let me check.");
+
+        // Mid-sentence there is no capital to hand over.
+        let result = filter_transcription_output("He said, Um, not today.", "en", &None);
+        assert_eq!(result, "He said, not today.");
     }
 
     #[test]

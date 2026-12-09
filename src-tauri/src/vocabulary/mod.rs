@@ -9,8 +9,6 @@ use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-pub const WHISPER_PROMPT_TOKENS: usize = 223;
-
 #[derive(Clone, Deserialize)]
 pub struct Correction {
     heard: String,
@@ -40,9 +38,6 @@ pub struct VocabularySnapshot {
     manual: Vec<String>,
     terms: Vec<String>,
     rules: Vec<Correction>,
-    // Filled once with the loaded Whisper model's tokenizer, before ASR.
-    // Mode 1 always uses the full frozen terms, independent of ASR packing.
-    packed: OnceLock<Vec<String>>,
 }
 
 impl VocabularySnapshot {
@@ -108,7 +103,6 @@ impl VocabularySnapshot {
             manual,
             terms,
             rules,
-            packed: OnceLock::new(),
         }
     }
 
@@ -116,13 +110,13 @@ impl VocabularySnapshot {
         &self.manual
     }
 
-    pub fn whisper_prompt(&self, model: &transcribe_cpp::Model) -> Option<String> {
-        let selected = self.packed.get_or_init(|| {
-            pack(&self.terms, |text| {
-                model.tokenize(text).map(|tokens| tokens.len())
-            })
-        });
-        (!selected.is_empty()).then(|| selected.join(", "))
+    /// Every name for the model's vocabulary, most important first: the
+    /// hand-typed words, then the shared names from the most recently seen.
+    /// transcribe.cpp drops terms from the end when the list exceeds the
+    /// model's prompt budget, never cutting a name in half. Mode 1 still gets
+    /// the whole list.
+    pub fn priority_terms(&self) -> Vec<String> {
+        self.terms.iter().rev().cloned().collect()
     }
 
     pub fn correct(&self, text: &str, language: Option<&str>, family: &str) -> String {
@@ -161,22 +155,6 @@ fn local_endpoint(base_url: &str) -> bool {
                         .is_ok_and(|ip| ip.is_loopback())
             })
     })
-}
-
-fn pack<E>(terms: &[String], mut tokens: impl FnMut(&str) -> Result<usize, E>) -> Vec<String> {
-    let mut selected = terms.to_vec();
-    while !selected.is_empty() {
-        // This is the exact normalization transcribe-cpp applies to initial_prompt.
-        let prompt = format!(" {}", selected.join(", ").trim());
-        match tokens(&prompt) {
-            Ok(count) if count <= WHISPER_PROMPT_TOKENS => return selected,
-            Ok(_) => {
-                selected.remove(0);
-            }
-            Err(_) => return Vec::new(), // no guessed character budget on failure
-        }
-    }
-    selected
 }
 
 /// Remember removals separately, and allow an explicit manual re-add to restore a name.
@@ -263,19 +241,6 @@ mod tests {
     }
 
     #[test]
-    fn packs_whole_names_by_tokens_with_priority_last_and_leading_space() {
-        let names = strings(&["Low Priority", "Middle", "Preferred"]);
-        let selected = pack(&names, |text| -> Result<usize, ()> {
-            assert!(text.starts_with(' '));
-            Ok(text.split(", ").count() * 100)
-        });
-        assert_eq!(selected, strings(&["Middle", "Preferred"]));
-        assert!(pack(&names, |_| Err::<usize, _>(())).is_empty());
-        assert!(pack(&names, |_| Ok::<_, ()>(224)).is_empty());
-        assert_eq!(pack(&names, |_| Ok::<_, ()>(223)), names);
-    }
-
-    #[test]
     fn mode1_cloud_filter_and_frozen_selection() {
         let snapshot = VocabularySnapshot::merge(None, &strings(&["Nebula", "Orbit Desk"]), &[]);
         let warm_up = snapshot.mode1_prompt(
@@ -284,12 +249,12 @@ mod tests {
             "custom",
             "http://127.0.0.1:8080/v1",
         );
-        // A deterministic tokenizer budget drops the first name from ASR only.
-        let packed = pack(&snapshot.terms, |text| -> Result<usize, ()> {
-            Ok(text.split(", ").count() * WHISPER_PROMPT_TOKENS)
-        });
-        assert_eq!(packed, strings(&["Orbit Desk"]));
-        snapshot.packed.set(packed).unwrap();
+        // The model's vocabulary takes the names most important first; Mode 1
+        // keeps the whole frozen list in its own order.
+        assert_eq!(
+            snapshot.priority_terms(),
+            strings(&["Orbit Desk", "Nebula"])
+        );
         let real_request = snapshot.mode1_prompt(
             "Names: ${vocabulary}",
             "mode1_cleanup",
