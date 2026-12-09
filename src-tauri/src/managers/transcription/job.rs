@@ -56,11 +56,15 @@ impl TranscriptionManager {
         // Read once: the model can't change until the job ends.
         let vocabulary = self.capture_vocabulary(&get_settings(&self.app_handle));
         let BatchContext {
-            settings,
+            mut settings,
             active_model,
             setup,
             ..
         } = self.batch_context(&audio, &vocabulary)?;
+        // The run got every name as vocabulary; text correction gets only the
+        // hand-typed words, as a dictation does, so a shared name can't be
+        // fuzzy-matched into ordinary words.
+        settings.custom_words = vocabulary.manual_words().to_vec();
 
         let backend = settings.vad_backend;
         let app_handle = self.app_handle.clone();
