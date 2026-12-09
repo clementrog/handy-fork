@@ -35,7 +35,6 @@ pub fn sanitize_name(value: &str) -> Option<String> {
 
 /// Lowest priority first. Manual spellings always override shared spellings.
 pub struct VocabularySnapshot {
-    manual: Vec<String>,
     terms: Vec<String>,
     rules: Vec<Correction>,
 }
@@ -99,15 +98,7 @@ impl VocabularySnapshot {
                 false
             }
         });
-        Self {
-            manual,
-            terms,
-            rules,
-        }
-    }
-
-    pub fn manual_words(&self) -> &[String] {
-        &self.manual
+        Self { terms, rules }
     }
 
     /// Every name for the model's vocabulary, most important first: the

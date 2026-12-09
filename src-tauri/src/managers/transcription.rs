@@ -1,7 +1,7 @@
 use crate::audio_toolkit::chunking;
 use crate::audio_toolkit::{
-    apply_custom_words, detect_output_language, normalize_transcription_output,
-    remove_filler_words, spoken_formatting, spoken_symbols, OutputLanguageEvidence,
+    detect_output_language, normalize_transcription_output, remove_filler_words, spoken_formatting,
+    spoken_symbols, OutputLanguageEvidence,
 };
 use crate::chinese_script::{chinese_variety_for_text, convert_chinese_script};
 use crate::engine_supervisor::{
@@ -1061,10 +1061,7 @@ impl TranscriptionManager {
             Some(outcome) => outcome,
             None => self.decode_batch(audio, vocabulary)?,
         };
-        let mut settings = get_settings(&self.app_handle);
-        // Fuzzy correction works on the hand-typed words only; the shared
-        // names reach the model as vocabulary and the correction rules below.
-        settings.custom_words = vocabulary.manual_words().to_vec();
+        let settings = get_settings(&self.app_handle);
         let language = outcome
             .setup
             .spoken_language(outcome.model_detected_language.as_deref());
@@ -1381,13 +1378,7 @@ fn finish_text(outcome: RunOutcome, settings: &AppSettings) -> (String, OutputLa
     let output_language = setup.output_language(settings, model_detected_language);
     debug!("Output language evidence: {:?}", output_language);
     // Skip fuzzy correction if the model already got the custom words.
-    let text = post_process_transcription_text(
-        text,
-        settings,
-        setup.custom_words_prompted(),
-        &output_language,
-        &setup.languages,
-    );
+    let text = post_process_transcription_text(text, settings, &output_language, &setup.languages);
     (text, output_language)
 }
 
@@ -1407,10 +1398,6 @@ struct RunSetup {
 
 impl RunSetup {
     /// Custom words went to the model as vocabulary; skip fuzzy correction.
-    fn custom_words_prompted(&self) -> bool {
-        !self.run_options.vocabulary.is_empty()
-    }
-
     /// The language the runs were in. When the model decided, the language
     /// it reported (if any).
     fn spoken_language(&self, model_detected_language: Option<&str>) -> LanguageDecision {
@@ -1812,7 +1799,6 @@ fn transcribe_cpp_run_plan(
 fn post_process_transcription_text(
     raw: String,
     settings: &AppSettings,
-    custom_words_already_prompted: bool,
     output_language: &OutputLanguageEvidence,
     supported_languages: &[String],
 ) -> String {
@@ -1846,15 +1832,12 @@ fn post_process_transcription_text(
             None => raw,
         };
 
-        let corrected = if !settings.custom_words.is_empty() && !custom_words_already_prompted {
-            apply_custom_words(
-                &raw,
-                &settings.custom_words,
-                settings.word_correction_threshold,
-            )
-        } else {
-            raw
-        };
+        // No sound-alike matching of the dictionary into the text (this
+        // fork's rule): on his corpus it turned ordinary French words into
+        // names ("qu'on" -> "Qwen") and cost Cohere 1.6 points of word
+        // error. Names reach a model that takes vocabulary as vocabulary,
+        // the shared corrections run after this, and Mode 1 gets the list.
+        let corrected = raw;
 
         let without_fillers = remove_filler_words(
             &corrected,
@@ -2160,7 +2143,6 @@ mod tests {
         let result = post_process_transcription_text(
             "Bonjour, euh, Paul. À la ligne. Écris à clement arobase gmail.com.".to_string(),
             &settings,
-            false,
             &french,
             &languages(&["en", "fr"]),
         );
@@ -2170,7 +2152,6 @@ mod tests {
         let result = post_process_transcription_text(
             "Hi, um, team. New paragraph. Tag it hashtag release.".to_string(),
             &settings,
-            false,
             &english,
             &languages(&["en", "fr"]),
         );
@@ -2184,7 +2165,6 @@ mod tests {
         let result = post_process_transcription_text(
             "Tag it hashtag release. New line.".to_string(),
             &off,
-            false,
             &english,
             &languages(&["en", "fr"]),
         );
@@ -2265,7 +2245,6 @@ mod tests {
             let result = post_process_transcription_text(
                 "学校に行きます".to_string(),
                 &settings,
-                false,
                 &evidence,
                 &languages(&["zh", "ja", "en"]),
             );
@@ -2285,7 +2264,6 @@ mod tests {
         let result = post_process_transcription_text(
             "欸我跟你说，我今天早上本来想要去咖啡厅工作，结果一打开电脑就发现，Oh my god, I forgot to charge my laptop last night.".to_string(),
             &settings,
-            false,
             &OutputLanguageEvidence::ModelDetected("en".to_string()),
             &languages(&["zh", "en", "ja"]),
         );
@@ -2322,7 +2300,6 @@ mod tests {
         let result = post_process_transcription_text(
             "我們今天下午一起去學校圖書館看書，然後再去吃晚飯。".to_string(),
             &settings,
-            false,
             &OutputLanguageEvidence::Unknown,
             &languages(&["zh", "en", "ja"]),
         );
@@ -2344,7 +2321,6 @@ mod tests {
         let result = post_process_transcription_text(
             "eu vi um carro".to_string(),
             &settings,
-            false,
             &evidence,
             &supported,
         );
@@ -2396,7 +2372,6 @@ mod tests {
         let result = post_process_transcription_text(
             "um uhm ok".to_string(),
             &settings,
-            false,
             &evidence,
             &languages(&["en", "pt"]),
         );
@@ -2416,7 +2391,6 @@ mod tests {
             "um so the weather forecast said it would probably rain throughout the whole weekend"
                 .to_string(),
             &settings,
-            false,
             &OutputLanguageEvidence::Unknown,
             &languages(&["en", "pt", "es", "de"]),
         );
@@ -2437,7 +2411,6 @@ mod tests {
         let result = post_process_transcription_text(
             "eu vi um carro na rua ontem de manhã quando fui ao mercado".to_string(),
             &settings,
-            false,
             &OutputLanguageEvidence::Unknown,
             &languages(&["en", "pt", "es", "de"]),
         );
@@ -2524,7 +2497,6 @@ mod tests {
         let result = post_process_transcription_text(
             "eu vi um carro".to_string(),
             &settings,
-            false,
             &evidence,
             &supported,
         );
@@ -2599,34 +2571,21 @@ mod tests {
     }
 
     #[test]
-    fn fuzzy_correction_is_skipped_exactly_when_vocabulary_was_sent() {
+    fn dictionary_words_are_never_sound_matched_into_the_text() {
         let settings = AppSettings {
-            selected_language: "en".to_string(),
-            custom_words: vec!["Handy".to_string()],
+            selected_language: "fr".to_string(),
+            custom_words: vec!["Qwen".to_string(), "Handy".to_string()],
             ..Default::default()
         };
-        let evidence = OutputLanguageEvidence::UserSelected("en".to_string());
-        let supported = languages(&["en"]);
-
-        // The model was already prompted with the term: leave its output alone.
-        let prompted = post_process_transcription_text(
-            "i use handy every day".to_string(),
+        let evidence = OutputLanguageEvidence::UserSelected("fr".to_string());
+        let text = "c'est bien qu'on utilise handy";
+        let result = post_process_transcription_text(
+            text.to_string(),
             &settings,
-            true,
             &evidence,
-            &supported,
+            &languages(&["en", "fr"]),
         );
-        assert_eq!(prompted, "i use handy every day");
-
-        // No vocabulary sent: the fuzzy post-correction fixes the casing.
-        let corrected = post_process_transcription_text(
-            "i use handy every day".to_string(),
-            &settings,
-            false,
-            &evidence,
-            &supported,
-        );
-        assert_eq!(corrected, "i use Handy every day");
+        assert_eq!(result, text);
     }
 
     #[test]
